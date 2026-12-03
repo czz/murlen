@@ -30,6 +30,53 @@ from murlen.ponte import (vocab_da_sequenze, tensorizza,  # noqa: E402
 
 CTX, PASSI, K, BATCH = 1024, 200, 3, 1
 PRIMI = 64          # primi simboli della finestra: il bordo
+ANOMALIA = False    # autograd.detect_anomaly sul backward:
+                    # nomina l'op che emette il primo nan
+TRACCIA = False     # hook backward su ogni modulo: stampa in
+                    # ordine (profondo -> superficiale) chi
+                    # trasporta gradiente non finito — il
+                    # modulo con uscita pulita e ingresso
+                    # sporco e' il produttore dell'esplosione
+
+
+_TRACCIA_STATO = {'on': False, 'done': False, 'n': 0}
+
+
+def _attacca_traccia(core, testa):
+    if getattr(core, '_traccia_on', False):
+        return
+    core._traccia_on = True
+    stato = _TRACCIA_STATO
+
+    def mk(nome):
+        def hk(mod, gin, gout):
+            # l'evento e' persistente: i controlli costosi
+            # servono solo DOPO il primo passo saltato —
+            # a regime normale l'hook costa un if
+            if not stato['on'] or stato['done']:
+                return
+
+            def s(t):
+                if torch.isnan(t).any():
+                    return 'nan'
+                if not torch.isfinite(t).all():
+                    return 'inf'
+                return 'ok'
+            gi = '/'.join(s(t) for t in gin
+                          if isinstance(t, torch.Tensor)) or '-'
+            go = '/'.join(s(t) for t in gout
+                          if isinstance(t, torch.Tensor)) or '-'
+            if 'nan' in gi + go or 'inf' in gi + go:
+                stato['n'] += 1
+                print('   traccia[%d] %s  in=%s out=%s'
+                      % (stato['n'], nome, gi, go), flush=True)
+                if stato['n'] >= 14:
+                    stato['done'] = True
+        return hk
+    for nome, mod in list(core.named_modules()) + \
+            [('testa.' + n, m) for n, m in
+             testa.named_modules()]:
+        mod.register_full_backward_hook(mk(nome or 'core'))
 
 
 def dati(n, seed, L=2 * CTX):
@@ -79,29 +126,116 @@ def sorpresa_simbolo(lo, Y):
     return torch.cat([s, ce], 1)
 
 
-def passo(core, testa, opt, W, sel, dev):
+def passo(core, testa, opt, W, sel, dev, stat=None):
+    """Con ANOMALIA il forward gira dentro detect_anomaly:
+    il traceback del nodo nan nomina il sito di creazione."""
+    if ANOMALIA:
+        with torch.autograd.detect_anomaly():
+            return _passo(core, testa, opt, W, sel, dev, stat)
+    return _passo(core, testa, opt, W, sel, dev, stat)
+
+
+def _passo(core, testa, opt, W, sel, dev, stat=None):
     """Un passo sulle 2 finestre in sequenza: z esce dalla prima
     ed entra nella seconda, il gradiente attraversa il bordo.
-    Con lui il foglietto (traccia episodica)."""
+    Con lui il foglietto (traccia episodica). stat conta i
+    passi saltati per gradiente non finito e, al primo,
+    nomina i parametri responsabili — uno stallo di
+    aggiornamenti deve essere visibile, non scoperto dopo."""
     z, mem, loss = None, None, 0.
-    for ids, pad in W:
+    for wi_, (ids, pad) in enumerate(W):
         X, Y = ids[sel, :-1], ids[sel, 1:]
-        z, h = core(X, pad[sel, :-1], causal=True, z0=z,
-                    mem0=mem)
+        z, h = core(X, pad[sel, :-1], causal=True,
+                    z0=z.detach() if z is not None and
+                    (getattr(core, '_zstac', False) or
+                     getattr(core, '_zstacwin', False))
+                    else z, mem0=mem)
+        if stat is not None and not stat[3] and (
+                not torch.isfinite(h).all() or
+                (z is not None and not
+                 torch.isfinite(z).all())):
+            stat[3] = 1
+            print('   attivazione non finita: finestra %d'
+                  ' h_fin=%s z_fin=%s' % (
+                      wi_, torch.isfinite(h).all().item(),
+                      'ok' if z is None else
+                      torch.isfinite(z).all().item()),
+                  flush=True)
         lo = testa(h)
         loss = loss + _ce(lo, Y)
         # consolida: le posizioni il cui simbolo era
         # imprevisto lasciano traccia per le finestre dopo
         mem = core.annota(h, sorpresa_simbolo(lo, Y),
                           pad[sel, :-1])
+    if TRACCIA and stat is not None and stat[0] > 0:
+        # gli hook si attaccano solo a evento iniziato:
+        # la loro registrazione cambia il packaging degli
+        # output e basta a rallentare il passo — a regime
+        # normale la traccia costa zero
+        _TRACCIA_STATO['on'] = True
+        _attacca_traccia(core, testa)
     opt.zero_grad()
     loss.backward()
-    ng = nn.utils.clip_grad_norm_(
-        list(core.parameters()) +
-        list(testa.parameters()), 1.)
-    if torch.isfinite(ng):
+    ps = [p for p in list(core.parameters()) +
+          list(testa.parameters()) if p.grad is not None]
+    # la norma si misura SENZA clip_grad_norm_: quello
+    # azzererebbe i gradienti (fattore 0 su norma inf)
+    # e il nome dei rami esplosi andrebbe perso
+    ng = float(torch.norm(torch.stack(
+        [p.grad.norm() for p in ps]))) if ps else 0.
+    if stat is not None and len(stat) > 4:
+        stat[4] = ng
+    if ps and ng == ng and ng != float('inf'):
+        nn.utils.clip_grad_norm_(ps, 1.)
         opt.step()
+        if stat is not None:
+            stat[2] = 1
     else:
+        if stat is not None:
+            stat[0] += 1
+            if not stat[1]:
+                stat[1] = 1
+                # il colpevole in congelamento: stato del
+                # modello + il batch esatto dell'esplosione
+                # — la dissezione avviene offline, non a
+                # colpi di run da ore
+                try:
+                    torch.save({
+                        'core': core.state_dict(),
+                        'testa': testa.state_dict(),
+                        'batch': [(ids[sel].cpu(), pad[sel].cpu())
+                                  for ids, pad in W],
+                    }, os.path.join(os.path.dirname(
+                        os.path.abspath(__file__)),
+                        'dati', 'esplosione.pt'))
+                except Exception as e:
+                    print('   salvataggio batch fallito: %s'
+                          % e, flush=True)
+                try:
+                    # dump su CPU: la GPU e' piena e
+                    # queste copie non toccano VRAM
+                    righe = []
+                    for nm, p in list(
+                            core.named_parameters()) + \
+                            list(testa.named_parameters()):
+                        if p.grad is None:
+                            continue
+                        g = p.grad.detach().float().cpu()
+                        if not torch.isfinite(g).all():
+                            righe.append((
+                                float('inf'), nm,
+                                'nan' if torch.isnan(
+                                    g).any() else 'inf'))
+                        else:
+                            righe.append(
+                                (g.norm().item(), nm, ''))
+                    righe.sort(key=lambda x: -x[0])
+                    for n_, nm, t in righe[:6]:
+                        print('   grad: %s  norma %.3e %s'
+                              % (nm, n_, t), flush=True)
+                except Exception as e:
+                    print('   dump grad fallito: %s' % e,
+                          flush=True)
         opt.zero_grad()
     return loss.item()
 
@@ -130,6 +264,8 @@ def allena(core, W, vocab, dev, passi=PASSI, batch=BATCH,
     ).manual_seed(seed), []
     ad = BatchAdattivo(batch, win)
     hist = []
+    stat = [0, 0, 0, 0, 0.]
+    ultimo_ok = -1
     for i in range(passi):
         libera = _vram(dev)
         nb = ad.scegli(libera)
@@ -142,7 +278,8 @@ def allena(core, W, vocab, dev, passi=PASSI, batch=BATCH,
             sel = torch.tensor(ordine[:nb])
             base = _azzera_picco(dev)
             try:
-                hist.append(passo(core, testa, opt, W, sel, dev))
+                hist.append(passo(core, testa, opt, W, sel,
+                                  dev, stat))
                 ordine = ordine[nb:]
                 break
             except RuntimeError as e:
@@ -173,15 +310,27 @@ def allena(core, W, vocab, dev, passi=PASSI, batch=BATCH,
             with torch.no_grad():
                 core.foglio.lam.clamp_(min=1.)
         sched.step()
+        if stat[2]:
+            stat[2] = 0
+            ultimo_ok = i
+        elif i - ultimo_ok >= 100:
+            # ogni gradiente e' esploso da 100 passi:
+            # il modello e' congelato — inutile bruciare
+            # GPU, l'eval comunque lo misura
+            print('stallo: %d passi senza aggiornamento,'
+                  ' allenamento interrotto'
+                  % (i - ultimo_ok), flush=True)
+            break
         picco = _picco(dev, base)
         if picco is not None:
             ad.registra(nb, win, picco)
         if (i + 1) % 25 == 0:
             print('passo %d/%d loss %.3f (batch %d) lam=%.3f'
-                  % (i + 1, passi, sum(hist[-25:]) / 25, nb,
-                     core.foglio.lam.item()
-                     if core.foglio is not None else -1),
-                  flush=True)
+                  ' saltati=%d gnorm=%.2e' % (
+                      i + 1, passi, sum(hist[-25:]) / 25, nb,
+                      core.foglio.lam.item()
+                      if core.foglio is not None else -1,
+                      stat[0], stat[4]), flush=True)
     return hist, testa
 
 

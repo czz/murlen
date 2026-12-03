@@ -20,6 +20,30 @@ JITTER = 0.1     # rumore di ingresso per
                  # universi (collassano)
 
 
+class _ZGradBound(torch.autograd.Function):
+    """Identita' in forward; in backward riscala il
+    gradiente se la norma supera c. Omeostasi del
+    credito sulla catena ricorrente di z — sorella
+    della layer_norm in forward ("senza, la ricorrenza
+    diverge"): il credito scorre intero in direzione,
+    ma non puo' comporre in ampiezza fino a inf
+    (l'esplosione avvelenava il backward di LN con
+    inf - inf -> nan: freeze assorbente a canale
+    attivo)."""
+
+    @staticmethod
+    def forward(ctx, x, c):
+        ctx.c = c
+        return x
+
+    @staticmethod
+    def backward(ctx, g):
+        n = g.norm()
+        if n > ctx.c:
+            g = g * (ctx.c / n)
+        return g, None
+
+
 class Block(nn.Module):
     """Pre-LN attn + FFN. Se kv!=None -> cross-attn su kv."""
 
@@ -371,6 +395,15 @@ class MultiUniverse(nn.Module):
         self._mem_cap = mem_cap or MEM_CAP
         self._coppie = None
         self._mem = []
+        self._zstac = False   # diagnostico: z non porta
+                              # gradiente oltre i bordi di blocco
+        self._zstacwin = False  # diagnostico: stacco solo
+                                # al bordo finestra (passo), non
+                                # fra blocchi — il carry interno
+                                # resta allenato
+        self._zclip = None    # omeostasi del gradiente di z:
+                              # None spento, altrimenti norma
+                              # massima del credito per nodo
 
     @property
     def mem(self):
@@ -715,6 +748,16 @@ class MultiUniverse(nn.Module):
                 z = z + (self.gate + g_c).sigmoid() * (z_new - z)
                 if self.comm_on:
                     z, _ = self.comm(z)
+                # omeostasi dentro la ricorrenza: il
+                # feedback z->upd/comm->z puo' avere
+                # guadagno >1 e z divergerebbe in una
+                # passata (misurato 20 -> 1.5e7 in 4
+                # iterazioni, nascosto dal layer_norm
+                # finale) — il backward su quegli
+                # intermedi trabocca in nan
+                z = F.layer_norm(z, (z.size(-1),))
+                if self._zclip is not None:
+                    z = _ZGradBound.apply(z, self._zclip)
             return z, h
         hs = []
         for a in range(0, N, self.tempo):
@@ -739,10 +782,18 @@ class MultiUniverse(nn.Module):
                     z_new - z)
                 if self.comm_on:
                     z, _ = self.comm(z)
-            # omeostasi: lo stato portato resta
-            # limitato — senza, la ricorrenza
-            # diverge in una passata
-            z = F.layer_norm(z, (z.size(-1),))
+                # omeostasi dentro la ricorrenza:
+                # senza, il feedback z->upd/comm->z
+                # diverge in una passata (misurato
+                # 20 -> 1.5e7 in 4 iterazioni) e il
+                # backward trabocca in nan — il
+                # layer_norm finale la mascherava
+                # senza impedirla
+                z = F.layer_norm(z, (z.size(-1),))
+                if self._zclip is not None:
+                    z = _ZGradBound.apply(z, self._zclip)
+            if self._zstac:
+                z = z.detach()
             hs.append(h_j)
             # il blocco appena visto lascia traccia:
             # la leggono i blocchi dopo. scrivi(a,

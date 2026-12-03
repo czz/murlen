@@ -79,7 +79,7 @@ def finestre(seqs, vocab, dev):
 # il grafo di una finestra pesa ~1GB; ricalcolarlo in
 # backward e' identico in matematica (RNG preservato)
 
-def _passo_ck(core, testa, opt, W, sel, dev):
+def _passo_ck(core, testa, opt, W, sel, dev, stat=None):
     z, mem, loss = None, None, 0.
     for ids, pad in W:
         X, Y = ids[sel, :-1], ids[sel, 1:]
@@ -101,6 +101,8 @@ def _passo_ck(core, testa, opt, W, sel, dev):
         opt.step()
     else:
         opt.zero_grad()
+        if stat is not None:
+            stat[0] += 1
     return loss.item()
 
 
