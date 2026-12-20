@@ -14,7 +14,7 @@ links still to verify:
 3. decoding: if (2) works but the loss is flat, the
    retrieved value is not usable by the head.
 
-python murlen/tests/check_pair.py [cuda|cpu] [steps] [anchor] [seed]
+python murlen/tests/check_pair.py [cuda|cpu] [steps]
 """
 import os
 import sys

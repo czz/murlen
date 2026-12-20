@@ -1,6 +1,6 @@
 """Regenerates tests/data/reference_bridge.json from the
 current code. To be run ONLY on the reference code
-(before the changes): python murlen/tests/reference.py
+(before the changes): python -m murlen.tests.reference
 """
 import json
 import os

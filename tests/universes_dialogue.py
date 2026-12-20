@@ -16,7 +16,7 @@ boundary: with the curriculum (mode_pos 200->0) the junction
 mechanism is learned and comm becomes load-bearing
 (muting it doubles W2 loss); the mode facts remain
 untransported (1st junction ~chance).
-python murlen/tests/universes_dialogue.py [cuda|cpu] [steps] [one]"""
+python murlen/tests/universes_dialogue.py [cuda|cpu] [steps]"""
 import copy
 import os
 import random
@@ -175,8 +175,7 @@ def evaluate(core, head, W, dev, vocab, single_fact=False):
 
 if __name__ == '__main__':
     dev = sys.argv[1] if len(sys.argv) > 1 else 'cuda'
-    steps = next((int(a) for a in sys.argv[2:]
-                  if a.isdigit()), 100)
+    steps = int(sys.argv[2]) if len(sys.argv) > 2 else 100
     single_fact = 'one' in sys.argv
     test = dialogue_data(64, 2, single_fact=single_fact)
     train0 = dialogue_data(8, 9, mode_pos=200,
@@ -195,14 +194,12 @@ if __name__ == '__main__':
                          head=head)
         hist += h2
         print('phase mode_pos=%d finished' % pos, flush=True)
-    checkpoint = ('universes_dialogue_1f.pt' if single_fact
-                  else 'universes_dialogue.pt')
     torch.save({'core': core.state_dict(),
                 'head': head.state_dict(),
                 'vocab': vocab},
                os.path.join(os.path.dirname(
                    os.path.abspath(__file__)),
-                   'data', checkpoint))
+                   'data', 'universes_dialogue.pt'))
     print('train: %.3f -> %.3f' % (hist[0],
                                    sum(hist[-10:]) / 10))
     evaluate(core, head, windows(test, vocab, dev), dev,

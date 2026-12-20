@@ -452,18 +452,6 @@ class MultiUniverse(nn.Module):
             self.mem_on = True
 
     def load_state_dict(self, sd, strict=True):
-        # checkpoints before the English migration: foglio ->
-        # scratchpad, scrittura -> write_gate
-        sd = dict(sd)
-        renamed = {}
-        for k, v in sd.items():
-            if k.startswith('foglio.scrittura.'):
-                k = 'scratchpad.write_gate.' + \
-                    k[len('foglio.scrittura.'):]
-            elif k.startswith('foglio.'):
-                k = 'scratchpad.' + k[len('foglio.'):]
-            renamed[k] = v
-        sd = renamed
         # old ckpt: one shared upd. Mitosis — each universe inherits
         # a COPY of the parent block: identical function at load,
         # then blocks diverge in training

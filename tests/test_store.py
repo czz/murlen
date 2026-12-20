@@ -133,37 +133,3 @@ def test_consolidation_threshold_configurable_confirm(tmp_path):
     assert st.latest(rec['id'])['state'] == 'candidate'
     st.confirm(rec)
     assert st.latest(rec['id'])['state'] == 'consolidated'
-
-
-def test_legacy_italian_schema_is_migrated(tmp_path):
-    p = tmp_path / 'legacy.jsonl'
-    legacy = {
-        'id': json.dumps(['episodio', 'vissuto', {'simboli': [3, 5]}],
-                         sort_keys=True),
-        'tipo': 'episodio',
-        'famiglia': 'episodio',
-        'forma': 'vissuto',
-        'parametri': {'simboli': [3, 5]},
-        'stato': 'candidata',
-        'nato': 0,
-        'n_confirm': 0,
-        'n_contra': 0,
-        'versione': 1,
-        'provenienza': 'gateway'}
-    p.write_text(json.dumps(legacy) + '\n')
-    st = Store(str(p))
-    rec = st.records[0]
-    assert rec['kind'] == 'episode'
-    assert rec['family'] == 'episode'
-    assert rec['form'] == 'lived'
-    assert rec['params'] == {'symbols': [3, 5]}
-    assert rec['state'] == 'candidate'
-    assert rec['n_confirmations'] == 0
-    assert rec['n_contradictions'] == 0
-    # re-observing the same episode confirms the legacy record
-    # instead of creating a duplicate under a new id
-    out = st.add('episode', 'lived', {'symbols': [3, 5]},
-                 'gateway', kind='episode')
-    assert out['id'] == legacy['id']
-    assert out['n_confirmations'] == 1
-    assert len(st.active('episode')) == 1

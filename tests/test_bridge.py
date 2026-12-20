@@ -232,14 +232,3 @@ def test_checkpoint_with_z_and_mem(tmp_path):
     sd = load_safe(model(10), p)
     assert torch.equal(sd['z'], z)
     assert torch.equal(sd['mem'][0], mem[0])
-
-
-def test_legacy_checkpoint_keys(tmp_path):
-    core = model(10, seed=1)
-    p = str(tmp_path / 'legacy.pt')
-    torch.save({'modello': core.state_dict()}, p)
-    other = model(10, seed=2)
-    sd = load_safe(other, p)
-    assert sd is not None and 'model' in sd and 'modello' not in sd
-    for a, b in zip(core.parameters(), other.parameters()):
-        assert torch.equal(a, b)

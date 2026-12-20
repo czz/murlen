@@ -15,7 +15,7 @@ Fresh mind per level, 300 steps, then the ablation.
   "write then exam" structure — the reader is born only with
   in-line use, and memcap measures the void forever
 
-python murlen/tests/probe_reader_min.py [cuda|cpu] [gate]"""
+python murlen/tests/probe_reader_min.py [cuda|cpu]"""
 import os
 import sys
 

@@ -455,8 +455,7 @@ def load_safe(core, path, head=None,
     """Load the most recent healthy checkpoint: corrupted,
     truncated or non-finite file -> fall back to .prev.
     -> the saved dict (with z/mem if present), None if nothing
-    healthy exists. Legacy Italian checkpoints (`modello`/`testa`)
-    are normalized to `model`/`head`."""
+    healthy exists."""
     for p in (path, path + '.prev'):
         if not os.path.exists(p):
             continue
@@ -466,14 +465,6 @@ def load_safe(core, path, head=None,
                 map_location=map_location)
         except Exception:
             continue
-        if 'modello' in sd:
-            if 'model' not in sd:
-                sd['model'] = sd['modello']
-            del sd['modello']
-        if 'testa' in sd:
-            if 'head' not in sd:
-                sd['head'] = sd['testa']
-            del sd['testa']
         if _finite(sd) and 'model' in sd:
             core.load_state_dict(sd['model'])
             if head is not None and \

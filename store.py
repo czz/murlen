@@ -10,11 +10,6 @@ the first observation; m = consolidation_threshold) ->
 demoted (counterexample recorded). Rules never confirmed
 and no longer recent are forgotten. Every state remains
 inspectable.
-
-Files written by the Italian mem_schema_v1.x are read and
-normalized in memory; new rows are written in the English
-schema. Legacy ids are preserved so existing records keep
-their identity across the migration.
 """
 import bisect
 import json
@@ -23,82 +18,11 @@ import os
 CONSOLIDATION_THRESHOLD = 2  # confirmations after the first
                              # observation needed to consolidate
 
-_KEY_MIGRATION = {
-    'tipo': 'kind',
-    'famiglia': 'family',
-    'forma': 'form',
-    'parametri': 'params',
-    'stato': 'state',
-    'nato': 'born',
-    'n_confirm': 'n_confirmations',
-    'n_contra': 'n_contradictions',
-    'versione': 'version',
-    'provenienza': 'source',
-    'motivo': 'reason',
-    'ultima_prova_contra': 'last_counterevidence'}
-
-_VALUE_MIGRATION = {
-    'regola': 'rule',
-    'episodio': 'episode',
-    'vissuto': 'lived',
-    'candidata': 'candidate',
-    'consolidata': 'consolidated',
-    'declassata': 'demoted',
-    'dimenticata': 'forgotten'}
-
-_PARAM_KEY_MIGRATION = {'simboli': 'symbols'}
-_REVERSE_VALUE_MIGRATION = {
-    'rule': 'regola',
-    'episode': 'episodio',
-    'lived': 'vissuto'}
-_REVERSE_PARAM_KEY_MIGRATION = {'symbols': 'simboli'}
-
-
-def _migrate_params(params):
-    if not isinstance(params, dict):
-        return params
-    return {_PARAM_KEY_MIGRATION.get(k, k): v
-            for k, v in params.items()}
-
-
-def _migrate_record(rec):
-    """Normalize a legacy Italian record to schema v2."""
-    out = dict(rec)
-    for old, new in _KEY_MIGRATION.items():
-        if old in out:
-            if new not in out:
-                out[new] = out[old]
-            del out[old]
-    for field in ('kind', 'family', 'form', 'state'):
-        if field in out:
-            out[field] = _VALUE_MIGRATION.get(
-                out[field], out[field])
-    if 'params' in out:
-        out['params'] = _migrate_params(out['params'])
-    return out
-
-
-def _legacy_params(params):
-    if not isinstance(params, dict):
-        return params
-    return {_REVERSE_PARAM_KEY_MIGRATION.get(k, k): v
-            for k, v in params.items()}
-
-
 def _rid(rec):
     """Stable id: family+form+params."""
     return json.dumps(
         [rec['family'], rec['form'],
          rec.get('params', [])],
-        sort_keys=True)
-
-
-def _legacy_rid(family, form, params):
-    """Id used by schema v1 for the project-owned record kinds."""
-    return json.dumps(
-        [_REVERSE_VALUE_MIGRATION.get(family, family),
-         _REVERSE_VALUE_MIGRATION.get(form, form),
-         _legacy_params(params)],
         sort_keys=True)
 
 
@@ -129,7 +53,7 @@ class Store:
                     if not ln:
                         continue
                     try:
-                        rec = _migrate_record(json.loads(ln))
+                        rec = json.loads(ln)
                     except ValueError:
                         # a tail truncated by a kill during
                         # append: the incomplete record never
@@ -200,17 +124,12 @@ class Store:
 
     def add(self, family, form, params, source,
             kind='rule', identity=None):
-        identity_params = identity if identity is not None else params
         rid = _rid({'family': family,
                     'form': form,
-                    'params': identity_params})
+                    'params': identity
+                    if identity is not None
+                    else params})
         st = self._by_id.get(rid)
-        if st is None:
-            # Records created before the English migration keep
-            # their legacy id. Recognize it so a re-observation
-            # confirms the same memory instead of duplicating it.
-            legacy = _legacy_rid(family, form, identity_params)
-            st = self._by_id.get(legacy)
         if st is not None:
             # the same form observed again in the world is a
             # verified episode: evidence updates, the count grows,
@@ -224,7 +143,7 @@ class Store:
                         'params': params,
                         'n_confirmations': n,
                         'state': state})
-            return self.latest(st['id'])
+            return self.latest(rid)
         rec = {
             'id': rid,
             'kind': kind,

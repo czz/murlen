@@ -96,7 +96,7 @@ def test_core_mem_accessor():
         return s
     with torch.no_grad():
         m(ids, pad, causal=True, write=write)
-    assert n_written[0] == 3        # 24/8 blocks
+    assert n_written[0] == 3        # 12/4 blocks
     assert all(t.dim() == 2 and
                t.size(1) == D_SMALL
                for t in m.mem)
