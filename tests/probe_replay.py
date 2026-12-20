@@ -1,0 +1,155 @@
+"""Replay in sleep: the gateway+hypothalamus cycle on the N=32 wall.
+
+probe_scaling_n32: at N=32 (~15 reads/fact per episode)
+the addressed reader stays flat at 2000 steps on fresh
+data. Question: the wake/sleep cycle of the organs —
+days lived in eval, nights with replay of the episodes
+archived in training — does it accumulate per-fact exposure
+and light up the channel where the single pass fails?
+
+A) control: 2000 steps on fresh data (flat baseline).
+B) cycle: 8 days of [wake: 8 episodes lived in eval,
+   mem0 carried, gateway.wake on the windows] + [night:
+   sleep — episodes of the day + replay from the Store,
+   steps divided by number of sequences]. Same 2000 total steps.
+
+If B << A on the first occurrences -> cumulated exposure
+via replay is enough; if both flat -> the constraint is the
+per-episode density and replay must be rethought.
+
+python murlen/tests/probe_replay.py [cuda|cpu] [b]
+"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
+import murlen.model as MM  # noqa: E402
+from murlen.bridge import (vocab_from_sequences,  # noqa: E402
+                           tensorize, PredictionHead)
+from murlen.store import Store  # noqa: E402
+from murlen.gateway import Gateway  # noqa: E402
+from universes_beyond_window import (  # noqa: E402
+    K, train, symbol_surprise)
+from probe_address_pressure import (  # noqa: E402
+    make_data, reader, JUN, NVAL, WIN)
+
+DAYS, DAY_STEPS, EP_DAY = 8, 250, 8
+TOT_STEPS = DAYS * DAY_STEPS
+
+
+def windows(seqs, vocab, dev):
+    """Like probe_address_pressure.windows but on the
+    sequences' own length (days 1024, replay ~256):
+    no all-padding windows."""
+    L = max(len(s) for s in seqs)
+    out = []
+    for a in range(0, L, WIN):
+        ids, pad = tensorize(
+            [s[a:a + WIN] for s in seqs], vocab, WIN)
+        out.append((ids.to(dev), pad.to(dev)))
+    return out
+
+
+@torch.no_grad()
+def wake(core, gw, head, seqs, vocab, dev, mem0=None):
+    """The day: windows lived in eval, the scratchpad
+    carries across windows (mem0), the windows that write
+    traces become episodes of the day. -> final mem."""
+    mem = mem0
+    for ids, pad in windows(seqs, vocab, dev):
+        X, Y = ids[:, :-1], ids[:, 1:]
+        _, h = core(X, pad[:, :-1], causal=True,
+                    mem0=mem)
+        surprise = symbol_surprise(head(h), Y)
+        mem = core.annotate(h, surprise, pad[:, :-1])
+        gw.wake(X, surprise, pad[:, :-1],
+                core.scratchpad)
+    return mem
+
+
+def sleep(core, gw, head, seqs, replay, vocab, dev,
+          steps, batch=8):
+    """The minimal night: first the episodes of the day,
+    then the replay from the Store; the steps are divided
+    by number of sequences — no chosen weight."""
+    n_g, n_r = len(seqs), len(replay)
+    p_g = round(steps * n_g / (n_g + n_r)) if n_r \
+        else steps
+    hist = []
+    if p_g:
+        h, head = train(
+            core, windows(seqs, vocab, dev), vocab,
+            dev, steps=p_g, batch=batch, head=head)
+        hist += h
+    if n_r and steps - p_g:
+        h, head = train(
+            core, windows(replay, vocab, dev), vocab,
+            dev, steps=steps - p_g, batch=batch,
+            head=head)
+        hist += h
+    return hist, head
+
+
+def arm(core_maker, vocab, dev):
+    """A) control: one pass of 2000 fresh steps."""
+    core = core_maker()
+    test = make_data(64, 2, 32)
+    trn = make_data(TOT_STEPS * 8, 1, 32)
+    hist, head = train(
+        core, windows(trn, vocab, dev), vocab, dev,
+        steps=TOT_STEPS, batch=8)
+    print('A train: %.3f -> %.3f' % (
+        hist[0], sum(hist[-10:]) / 10), flush=True)
+    reader(core, head, test, vocab, dev)
+
+
+def arm_cycle(core_maker, vocab, dev, tmp):
+    """B) days of wake + nights with replay."""
+    core = core_maker().to(dev).eval()
+    st = Store(str(tmp / 'episodes.jsonl'))
+    gw = Gateway(st)
+    test = make_data(64, 2, 32)
+    head = PredictionHead(
+        max(vocab.values()) + 1,
+        core.enc.tok.embedding_dim).to(dev)
+    mem = None
+    for g in range(DAYS):
+        day = make_data(EP_DAY, 10 + g, 32)
+        mem = wake(core, gw, head, day,
+                   vocab, dev, mem0=mem)
+        replay = gw.sleep()
+        hist, head = sleep(
+            core, gw, head, day, replay, vocab,
+            dev, steps=DAY_STEPS)
+        print('day %d: archive=%d episodes, '
+              'replay=%d, loss %.3f -> %.3f' % (
+                  g, len(st.active('episode')),
+                  len(replay), hist[0],
+                  sum(hist[-10:]) / 10), flush=True)
+    reader(core, head, test, vocab, dev)
+
+
+if __name__ == '__main__':
+    dev = sys.argv[1] if len(sys.argv) > 1 else 'cuda'
+    tmp = tempfile.TemporaryDirectory()
+    t0 = make_data(8, 9, 32)
+    allsyms = [list(range(0, JUN + NVAL + 2))]
+    vocab, n = vocab_from_sequences(
+        t0 + make_data(64, 2, 32) + allsyms)
+
+    def maker():
+        torch.manual_seed(0)
+        return MM.MultiUniverse(n, K=K)
+
+    if len(sys.argv) < 3 or sys.argv[2] != 'b':
+        print('=== A) control: 2000 fresh steps ===',
+              flush=True)
+        arm(maker, vocab, dev)
+    print('=== B) cycle: %d days x %d steps ===' % (
+        DAYS, DAY_STEPS), flush=True)
+    arm_cycle(maker, vocab, dev, Path(tmp.name))

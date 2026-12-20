@@ -2,66 +2,55 @@
 
 # MURLEN
 
-**Multi-Universe Learning/Reasoning Network**: un modello che impara a **prevedere sequenze di simboli**, con una memoria persistente su file.
+**Multi-Universe Learning/Reasoning Network**: a model that learns to **predict sequences of symbols**, with persistent memory on file.
 
-MURLEN è un **motore predittivo a voci multiple**: gli universi
-sono ipotesi parallele sul mondo — il meccanismo del pensiero,
-della simulazione (immaginare = far girare il modello a vuoto) e
-del confronto fra interpretazioni (`Comm` è il "palcoscenico"
-della global workspace theory: ogni universo espone una voce,
-ogni slot sceglie chi ascoltare). `z`, lo stato portato fra i
-blocchi, è la memoria di lavoro: volatile, riscritta di
-continuo, con un gate che può proteggere slot dalla
-riscrittura. Il deposito dei fatti a lungo termine è `store.py`,
-e `gateway.py` è la porta che lo collega al foglietto: gli
-episodi che lasciano tracce entrano nell'archivio nel sonno e
-tornano come replay nel consolidamento.
+MURLEN is a **multi-voice predictive engine**: universes are parallel hypotheses about the world — the mechanism of thought, simulation (imagining = running the model in idle) and comparison between interpretations (`Comm` is the "stage" of global workspace theory: every universe exposes a voice, every slot chooses whom to listen to). `z`, the state carried between blocks, is working memory: volatile, continually rewritten, with a gate that can protect slots from rewriting. The long-term fact repository is `store.py`, and `gateway.py` is the door connecting it to the scratchpad: episodes that leave traces enter the archive during sleep and return as replay during consolidation.
 
-MURLEN non lavora su testo, audio o video grezzi. Riceve **sequenze di numeri interi**, dove ogni numero è un simbolo (un glifo, un suono, ...), e impara a indovinare il simbolo successivo. Non riceve etichette: il segnale di apprendimento è l'errore di predizione (la "sorpresa").
+MURLEN does not work on raw text, audio or video. It receives **sequences of integers**, where every number is a symbol (a glyph, a sound, ...), and learns to guess the next symbol. It receives no labels: the learning signal is prediction error ("surprise").
 
-La trasformazione dei dati (testo, immagini, audio) in simboli **non** è compito di MURLEN: deve avvenire prima, fuori da MURLEN.
+Transforming data (text, images, audio) into symbols is **not** MURLEN's task: it must happen first, outside MURLEN.
 
 ```
-sequenze di simboli (id interi)  ->  MURLEN (predizione + memoria)
+sequences of symbols (integer ids)  ->  MURLEN (prediction + memory)
 ```
 
-Licenza: [BUSL 1.1](LICENSE) — libera per uso non commerciale (ricerca, studio, no-profit); le aziende che vogliono farne uso commerciale devono acquistare una licenza. Quattro anni dopo la pubblicazione ogni versione diventa automaticamente **GPL-3.0-or-later**: resta open source per sempre.
+License: [BUSL 1.1](LICENSE) — free for non-commercial use (research, study, non-profit); companies that want commercial use must purchase a license. Four years after publication every version automatically becomes **GPL-3.0-or-later**: it remains open source forever.
 
-![Architettura: simboli -> encoder -> universi (z ricorrente, comm fra voci) -> testa; la sorpresa scrive il foglietto e fa nascere universi; il gateway porta gli episodi allo Store e nel sonno li ripresenta come replay](architettura.jpg)
+![Architecture: symbols -> encoder -> universes (recurrent z, comm among voices) -> head; surprise writes the scratchpad and creates universes; the gateway carries episodes to the Store and during sleep presents them again as replay](architecture.jpg)
 
-## Struttura
+## Structure
 
-| File | Ruolo |
-|------|-------|
-| `model.py` | Il nucleo: `MultiUniverse`, rete neurale con K universi |
-| `ponte.py` | Converte i simboli in token e allena la predizione del simbolo successivo |
-| `store.py` | Memoria persistente delle regole (file JSONL append-only) |
-| `gateway.py` | La porta fra il foglietto e l'archivio: episodi fuori, replay dentro |
+| File | Role |
+|------|------|
+| `model.py` | The core: `MultiUniverse`, neural network with K universes |
+| `bridge.py` | Converts symbols into tokens and trains next-symbol prediction |
+| `store.py` | Persistent rule memory (append-only JSONL file) |
+| `gateway.py` | The door between scratchpad and archive: episodes out, replay in |
 
 ### `model.py`: MultiUniverse
 
-- **Encoder** transformer condiviso: `D=384`, `8` layer, `8` teste, contesto massimo `CTX=1024` simboli.
-- **K universi**: ogni universo ha uno stato latente privato di `M=32` slot e un proprio blocco di aggiornamento (`UpdK`). L'aggiornamento è ripetuto `T=4` volte.
-- **Nascita degli universi** (`init`): come parte `z` all'inizio di ogni forward.
-  - `'learned'` (default): ogni universo ha un'identità ereditaria — un embedding `E_k` appreso, diverso per universo — più una proiezione del contenuto della sequenza, uguale per tutti. Gli universi nascono già diversi.
-  - `'projected'`: gli universi nascono identici (`z=0`). Query condivise leggono l'input e ogni universo ha una propria mappa `W_k` inizializzata a zero: la diversità nasce solo dal gradiente (pesi separati + jitter).
-  La scelta è strutturale: le due forme hanno parametri diversi e un checkpoint non si converte. Misurato (`confronto_init`, 3 semi, sia nati a `K` sia cresciuti da 1 con `cresci()`): loss equivalente entro il rumore dei semi in entrambi gli scenari — la scelta è di disegno, non di prestazione.
-- **Asimmetria fra universi**: durante il training ogni universo riceve una versione dell'input leggermente rumorosa (`JITTER=0.1`).
-- **Comunicazione** (`comm=True`): ogni universo espone un riassunto del proprio stato (la sua "voce"); sul canale passa solo la deviazione dal coro — ciò che una voce dice di diverso dalle altre. Ogni slot di ogni universo legge le voci per contenuto (`Comm`, cross-attention): chi ascolta chi dipende dal contesto, non da un voto globale. Attiva di default con `K>1`; va decisa alla creazione del modello.
-- **Modalità ricorrente** (`tempo=N`): la sequenza viene elaborata a blocchi di N simboli; lo stato degli universi passa da un blocco al successivo — sia via `zinj` (broadcast) sia via `zread` (lettura a contenuto: ogni posizione interroga gli slot di `z`). Ogni slot ha un gate proprio che può rallentarne la riscrittura fino a proteggerlo. Di default `tempo=64` con `K>1` (`TEMPO_UNIVERSI`) e `tempo=0` con `K=1`. L'omeostasi della ricorrenza è **dentro** il loop: `z` è normalizzato a ogni iterazione di aggiornamento, non solo a fine blocco — il feedback `z→upd/comm→z` può avere guadagno maggiore di uno e senza il bound `z` diverge geometricamente dentro una singola passata forward (misurato 20→1.5×10⁷ in 4 iterazioni, mascherato in uscita dal layer_norm finale), e il backward attraverso quegli intermedi trabocca in NaN congelando il training in modo assorbente.
-- **Foglietto** (`foglio`, attivo quando `tempo>0`): memoria episodica indirizzata a contenuto. Dopo ogni finestra `annota(h, sorpresa, pad)` consolida le posizioni il cui simbolo era imprevisto (fence dei quartili sulla distribuzione delle sorprese, più il confine d'episodio): lasciano una traccia snapshot che le posizioni successive interrogano per contenuto, anche oltre il contesto. Il canale sta su `foglio.lam` come `comm`. Si passa fra finestre con `mem0` — distinto da `z0`: si possono ablazionare separatamente. In `impara_predizione` la scrittura avviene dentro il `forward`, a ogni blocco di `tempo`: l'organo si allena anche dentro una finestra sola. Capienza `MEM_CAP=256` tracce. Variante `mem_gate=True`: la scelta di cosa scrivere è appresa da un gate sigmoide invece del fence dei quartili — misurata apprendibile sulla sonda a due fatti (`tests/universi_gate.py`, 1a giunzione sotto il caso su due seed). Misurato: trasporta un fatto discreto oltre ~500 simboli (dove `z` non ci riesce); il binding di due fatti insieme è appreso solo parzialmente. Variante `coppia=True`: la traccia è indicizzata dal binding discreto della coppia di simboli `(s_{p-1}, s_p)` — ogni coppia distinta lascia una traccia una volta sola (le ripetizioni no), la riga è `(chiave 2d, h)` e la lettura proietta `h` nello spazio chiave con `qpair`; `lam` parte a 1.0 perché l'init muto si chiude da solo (letture casuali peggiorano la loss → il gate si abbassa → niente gradiente sull'indirizzamento). Sotto-variante `ancora=True`: metà sinistra della query è l'embedding del simbolo corrente (filtro di famiglia senza apprendimento), solo la metà destra si impara, zero-init. Sotto-variante `simbolo=True`: il valore della riga è `emb(s_p)` al posto di `h` — il contenuto richiamato è il simbolo stesso (già metà destra della chiave), non lo stato che lo prediceva: la traccia risponde in spazio vocabolario e la testa, essendo lineare, fa da un-embedding appreso.
-- **Crescita** (`cresci()`): aggiunge un universo con "voce" inizialmente muta (pesi a zero). Passando da 1 a 2 universi accende da sola comunicazione (anch'essa muta all'inizio) e `tempo=64`, se non sono stati scelti alla creazione. Funziona con entrambi gli `init` (`'learned'` e `'projected'`). Può scattare da sola durante il training: vedi `vigilanza` in `impara_predizione`.
-- **Compatibilità**: i checkpoint vecchi, con un unico blocco di aggiornamento condiviso, vengono caricati copiando quel blocco in ogni universo.
+- **Shared transformer encoder**: `D=384`, `8` layers, `8` heads, maximum context `CTX=1024` symbols.
+- **K universes**: every universe has a private latent state of `M=32` slots and its own update block (`UpdK`). The update is repeated `T=4` times.
+- **Birth of universes** (`init`): how `z` is formed at the start of every forward.
+  - `'learned'` (default): every universe has an inherited identity — a learned embedding `E_k`, different for each universe — plus a projection of the sequence content, identical for all. Universes are born already different.
+  - `'projected'`: universes are born identical (`z=0`). Shared queries read the input and every universe has its own map `W_k` initialized to zero: diversity arises only from gradient (separate weights + jitter).
+  The choice is structural: the two forms have different parameters and a checkpoint does not convert. Measured (`compare_init`, 3 seeds, both born at `K` and grown from 1 with `grow()`): equivalent loss within seed noise in both scenarios — the choice is one of design, not performance.
+- **Asymmetry among universes**: during training every universe receives a slightly noisy version of the input (`JITTER=0.1`).
+- **Communication** (`comm=True`): every universe exposes a summary of its state (its "voice"); only the deviation from the chorus passes through the channel — what one voice says differently from the others. Every slot of every universe reads voices by content (`Comm`, cross-attention): who listens to whom depends on context, not on a global vote. Enabled by default with `K>1`; it must be chosen when creating the model.
+- **Recurrent mode** (`block_size=N`): the sequence is processed in blocks of N symbols; universe state passes from one block to the next — both through `zinj` (broadcast) and `zread` (content reading: every position queries the slots of `z`). Every slot has its own gate that can slow rewriting down to protecting it. Default is `block_size=64` with `K>1` (`UNIVERSE_BLOCK_SIZE`) and `block_size=0` with `K=1`. Recurrence homeostasis is **inside** the loop: `z` is normalized at every update iteration, not only at the end of a block — the `z→upd/comm→z` feedback can have gain greater than one and without the bound `z` diverges geometrically inside a single forward pass (measured 20→1.5×10⁷ in 4 iterations, masked at output by the final layer_norm), and the backward through those intermediates overflows into NaN, freezing training as an absorbing state.
+- **Scratchpad** (`mem`, active when `block_size>0`): content-addressed episodic memory. After every window `annotate(h, surprise, pad)` consolidates positions whose symbol was unexpected (quartile fence over the surprise distribution, plus the episode boundary): they leave a snapshot trace that later positions query by content, even beyond the context. The channel lives on `scratchpad.lam` like `comm`. State is passed between windows with `mem0` — distinct from `z0`: they can be ablated separately. In `learn_prediction` writing happens inside `forward`, at every `block_size` block: the organ trains even inside a single window. Capacity `MEM_CAP=256` traces. Variant `mem_gate=True`: what to write is learned by a sigmoid gate instead of the quartile fence — measured as learnable on the two-fact probe (`tests/universes_gate.py`, first junction below chance on two seeds). Measured: it carries a discrete fact beyond ~500 symbols (where `z` cannot); binding two facts together is only partially learned. Variant `pair=True`: the trace is indexed by the discrete binding of the symbol pair `(s_{p-1}, s_p)` — every distinct pair leaves a trace only once (repetitions do not), the row is `(2d key, h)` and reading projects `h` into key space with `qpair`; `lam` starts at 1.0 because silent init closes by itself (random reads worsen loss → the gate lowers → no gradient on addressing). Sub-variant `anchor=True`: the left half of the query is the embedding of the current symbol (a family filter without learning); only the right half is learned, zero-init. Sub-variant `symbol=True`: the row value is `emb(s_p)` instead of `h` — the recalled content is the symbol itself (already the right half of the key), not the state that predicted it: the trace answers in vocabulary space and the head, being linear, acts as a learned un-embedding.
+- **Growth** (`grow()`): adds a universe with an initially silent "voice" (zero weights). Moving from 1 to 2 universes automatically enables communication (also silent at first) and `block_size=64`, if they were not chosen at creation. It works with both `init` modes (`'learned'` and `'projected'`). It can fire by itself during training: see `vigilance` in `learn_prediction`.
+- **Compatibility**: old checkpoints, with a single shared update block, are loaded by copying that block into every universe. Checkpoints written before the English migration with `foglio.*` keys are normalized to `scratchpad.*` at load time.
 
-`forward(ids, pad, causal=False, z0=None, mem0=None, scrivi=None)` restituisce `(z, h)`:
-- `z`: stato finale degli universi, forma `(B, K, M, D)`;
-- `h`: rappresentazione della sequenza, forma `(B, N, D)`.
+`forward(ids, pad, causal=False, z0=None, mem0=None, write=None)` returns `(z, h)`:
+- `z`: final universe state, shape `(B, K, M, D)`;
+- `h`: sequence representation, shape `(B, N, D)`.
 
-`z0` e `mem0` portano lo stato da una chiamata all'altra: se malformati vengono scartati e si riparte da zero, senza errori. `annota(...)` restituisce le tracce da ripassare alla chiamata seguente come `mem0` — ma solo nella modalità a finestra: a blocchi è il `forward` stesso a chiamarla e i ritorni si perdono nel flusso, quindi lo stato si legge con la proprietà `core.mem` — non serve comunque toccare `_mem`. `scrivi` è il gancio usato da `impara_predizione` per consolidare il foglietto dentro il forward; lasciarlo `None` mantiene il comportamento a finestre.
+`z0` and `mem0` carry state from one call to the next: if malformed they are discarded and the model restarts from zero, without errors. `annotate(...)` returns the traces to pass to the next call as `mem0` — but only in window mode: in block mode `forward` itself calls it and the returns are lost in the flow, so state is read with the `core.mem` property — there is no need to touch `_mem`. `write` is the hook used by `learn_prediction` to consolidate the scratchpad inside forward; leaving it `None` keeps window behavior.
 
-`z` e le tracce **non** sono nello `state_dict`: sono stato di runtime, non pesi appresi. `torch.save(m.state_dict())` salva la conoscenza ma non "dove era arrivato il pensiero" — al caricamento `z` riparte da zero e il foglietto è vuoto (come un risveglio). Per riprendere con continuità si passano `z` e `mem` a `salva_sicuro` (vedi `ponte.py`), che li stacca dal grafo da sé.
+`z` and traces are **not** in the `state_dict`: they are runtime state, not learned weights. `torch.save(m.state_dict())` saves knowledge but not "where thought had arrived" — at load time `z` restarts from zero and the scratchpad is empty (like waking up). To resume continuously, pass `z` and `mem` to `save_safe` (see `bridge.py`), which detaches them from the graph by itself.
 
-Le dimensioni si scelgono quando si crea il modello; se non si indicano valgono le costanti in cima a `model.py`:
+Dimensions are chosen when creating the model; if unspecified, the constants at the top of `model.py` apply:
 
 ```python
 core = MultiUniverse(vocab, K=3, comm=True, init='projected',
@@ -69,53 +58,55 @@ core = MultiUniverse(vocab, K=3, comm=True, init='projected',
                      enc_layers=12, T=4, jitter=0.1)
 ```
 
-`d` deve essere divisibile per `nhead`. Un checkpoint va ricaricato in un modello creato con le stesse dimensioni.
+`d` must be divisible by `nhead`. A checkpoint must be reloaded into a model created with the same dimensions.
 
-### `ponte.py`: simboli -> predizione
+### `bridge.py`: symbols -> prediction
 
-- `vocab_da_sequenze(seqs)`: mappa i simboli visti su id contigui (gli id `0` e `1` restano riservati, `1`=PAD).
-- `tensorizza(seqs, vocab, ctx)`: crea i tensori di id e la maschera di padding.
-- `impara_predizione(core, seqs, vocab, passi, ..., batch=None, seed=0)`: allena il modello a predire il simbolo successivo (cross-entropy, AdamW, gradient clipping). Restituisce lo storico della loss e la testa di predizione.
-  - `ctx`: simboli per sequenza; `None` = il contesto del modello (non può superarlo).
-  - `testa`: la testa restituita da una chiamata precedente, per continuare ad allenarla invece di ripartire da zero (utile per allenare a puntate, per esempio prima e dopo `cresci()`).
-  - `riscaldamento`: nei primi passi `lr` sale gradualmente fino al valore scelto (`None` = un quinto dei passi, al massimo 200; `0` = `lr` fisso). Evita che l'addestramento si blocchi all'inizio con `lr` alti.
-  - `batch`: sequenze per passo al massimo (mini-batch, rimescolate con `seed`); `None` = tutte insieme.
-  - `vigilanza`: soglia di sorpresa assoluta — se la loss resta sopra per `pazienza` passi consecutivi, gli universi presenti non spiegano i dati e `cresci()` scatta da sola (l'optimizer viene ricreato con il lr corrente). `universi_max` ferma la crescita (`8` di default). `None` = crescita solo manuale.
-  - `diversita`: peso della repulsione fra le voci (`0` = spenta). Se `>0`, le voci troppo simili fra loro pagano in loss — pressione perché ogni universo dica qualcosa di diverso, così parlarsi conviene.
-  - Su GPU il batch è adattivo: a ogni passo riempie la VRAM libera in quel momento, scende se altri programmi (browser, desktop) la occupano e risale quando la liberano. Se la memoria viene rifiutata a passo in corso, il passo si ripete con le sequenze che ci stanno; se non ne sta nemmeno una, aspetta che la VRAM si liberi (`ATTESA_MAX`, 5 minuti). Resta sempre libero un margine del 5% (`MARGINE`).
-  - Il padding arriva solo fino alla sequenza più lunga del gruppo, non fino a `ctx`; i tensori vengono creati per-batch, non sull'intero corpus.
-  - Sequenze di meno di due simboli vengono saltate (non hanno input→target); se non ne resta nessuna solleva `ValueError`.
-  - Con `tempo=0` (o `tempo` maggiore della lunghezza della sequenza) gli universi non influiscono sulla predizione e non vengono calcolati.
-- `salva_sicuro(core, path, testa=None, z=None, mem=None)` / `carica_sicuro(core, path, testa=None)`: checkpoint con garanzie — ogni tensore dev'essere finito (mai NaN su disco; se non lo è il salvataggio è rifiutato e il file precedente resta intatto), la scrittura è atomica (`.tmp` + `os.replace`: mai un file a metà), e il file precedente diventa `path+'.prev'` — l'ultimo sano resta sempre. In caricamento un file corrotto/troncato/non finito fa ripiegare su `.prev`. Restituisce `True`/`False` (salva) e il dict con `z`/`mem` o `None` (carica). `z` e `mem` vengono staccati dal grafo da soli.
+- `vocab_from_sequences(seqs)`: maps seen symbols onto contiguous ids (ids `0` and `1` remain reserved, `1`=PAD).
+- `tensorize(seqs, vocab, ctx)`: creates id tensors and the padding mask.
+- `learn_prediction(core, seqs, vocab, steps, ..., batch=None, seed=0)`: trains the model to predict the next symbol (cross-entropy, AdamW, gradient clipping). Returns loss history and the prediction head.
+  - `ctx`: symbols per sequence; `None` = model context (it cannot exceed it).
+  - `head`: the head returned by a previous call, to continue training it instead of restarting from zero (useful for training in installments, for example before and after `grow()`).
+  - `warmup`: in the first steps `lr` rises gradually to the chosen value (`None` = one fifth of steps, at most 200; `0` = fixed `lr`). It prevents training from stalling at the beginning with high `lr`.
+  - `batch`: maximum sequences per step (mini-batches, shuffled with `seed`); `None` = all together.
+  - `vigilance`: absolute surprise threshold — if loss stays above it for `patience` consecutive steps, the existing universes do not explain the data and `grow()` fires by itself (the optimizer is recreated with the current lr). `max_universes` stops growth (`8` by default). `None` = manual growth only.
+  - `diversity`: weight of repulsion among voices (`0` = off). If `>0`, voices too similar to each other pay in loss — pressure for every universe to say something different, so talking to each other is worthwhile.
+  - On GPU the batch is adaptive: at every step it fills the VRAM free at that moment, decreases if other programs (browser, desktop) occupy it and rises when they release it. If memory is rejected mid-step, the step is repeated with the sequences that fit; if not even one fits, it waits for VRAM to be released (`MAX_WAIT`, 5 minutes). A 5% margin always remains free (`MARGIN`).
+  - Padding reaches only the longest sequence in the group, not `ctx`; tensors are created per-batch, not over the whole corpus.
+  - Sequences shorter than two symbols are skipped (they have no input→target); if none remain it raises `ValueError`.
+  - With `block_size=0` (or `block_size` greater than sequence length) universes do not affect prediction and are not computed.
+- `save_safe(core, path, head=None, z=None, mem=None)` / `load_safe(core, path, head=None)`: checkpoint with guarantees — every tensor must be finite (never NaN on disk; if it is not, saving is rejected and the previous file remains intact), writing is atomic (`.tmp` + `os.replace`: never half a file), and the previous file becomes `path+'.prev'` — the last healthy one always remains. At load time a corrupted/truncated/non-finite file falls back to `.prev`. Returns `True`/`False` (save) and the dict with `z`/`mem` or `None` (load). `z` and `mem` are detached from the graph automatically. Legacy checkpoints using the Italian keys `modello`/`testa` are normalized to `model`/`head` at load time.
 
-### `store.py`: memoria
+### `store.py`: memory
 
-File JSONL **append-only**: niente viene sovrascritto, ogni cambiamento aggiunge una riga. Ogni regola segue un ciclo di vita:
+Append-only JSONL file: nothing is overwritten, every change adds a row. Every rule follows a lifecycle:
 
 ```
-candidata --(>= m_consolida conferme dopo la prima osservazione, default 2)--> consolidata
+candidate --(>= consolidation_threshold confirmations after the first observation, default 2)--> consolidated
     |                              |
-    +------ controesempio ---------+--> declassata
-candidata mai confermata e vecchia --> dimenticata
+    +------ counterexample --------+--> demoted
+candidate never confirmed and old --> forgotten
 ```
 
-La soglia si sceglie per ogni memoria e si può cambiare in qualsiasi momento: `Store('ascolta.jsonl', m_consolida=4)`, poi `st.m_consolida = 3`. Così ogni canale (lettura, ascolto, visione) può avere la sua.
+The threshold is chosen for each memory and can be changed at any time: `Store('listen.jsonl', consolidation_threshold=4)`, then `st.consolidation_threshold = 3`. Thus every channel (reading, listening, vision) can have its own.
 
-Metodi principali: `add`, `conferma`, `contraddice`, `revidi`, `simili`, `attive`, `consolidate`, `dimentica`, `audit`, `close`. Nota su `attive`: senza famiglia restituisce solo i record `tipo='regola'`; con famiglia restituisce tutti i tipi — serve a `dimentica`, che deve far decadere anche gli episodi. `simili` richiama per campi uguali fra i parametri, solo sullo stato corrente di ogni regola (le versioni storiche non contano), con un piccolo rinforzo per le regole già confermate; l'indice invertito sui campi evita di scansionare lo store intero.
-Lo store tiene un handle di append persistente (`close()` lo rilascia, altrimenti alla fine del processo). Le query stanno sugli indici in RAM (`_by_id` stato corrente, `_inv` campi, `_by_n` conferme per famiglia); il file si rilegge solo all'avvio.
-Se il processo viene interrotto a metà scrittura, la riga incompleta viene eliminata al caricamento.
+Main methods: `add`, `confirm`, `contradict`, `revise`, `similar`, `active`, `consolidated`, `forget`, `audit`, `close`. Note on `active`: without a family it returns only records with `kind='rule'`; with a family it returns all kinds — `forget` needs it to decay episodes too. `similar` recalls by equal fields among parameters, only on the current state of every rule (historical versions do not count), with a small reinforcement for rules already confirmed; the inverted index over fields avoids scanning the whole store.
+The store keeps a persistent append handle (`close()` releases it, otherwise it closes at process end). Queries use RAM indexes (`_by_id` current state, `_inv` fields, `_by_n` confirmations per family); the file is reread only at startup.
+If the process is interrupted mid-write, the incomplete row is removed at load time.
 
-### `gateway.py`: la porta episodi <-> archivio
+The current schema is English (`mem_schema_v2`). Files written by the Italian `mem_schema_v1.x` are read and normalized in memory; new rows are written in the English schema. Legacy ids are preserved, so re-observing an episode already stored before the migration confirms the same memory instead of duplicating it.
 
-Message broker bidirezionale fra le tracce del foglietto e lo Store. Le tracce sono vettori `h` senza simboli: l'episodio archiviabile è la finestra che le ha prodotte, catturata al confine.
+### `gateway.py`: the episodes <-> archive door
 
-- `Gateway(store)` — il broker si costruisce su uno Store esistente.
-- `veglia(ids, sorpresa, pad, foglio)` — annota come episodi del giorno le finestre vissute che hanno lasciato tracce oltre al confine d'episodio (sempre tracciato). La scelta "cosa merita memoria" resta del foglietto (il suo fence dei quartili): qui si chiede solo *questa finestra ha scritto?*. Gli episodi sono simboli grezzi, nessuna interpretazione.
-- `sonno(recenti=None)` — consegna gli episodi all'archivio (record `tipo='episodio'`; ri-osservare gli stessi simboli nel mondo è una conferma vera, decisa per identità), fa decadere i mai-rinforzati (`dimentica`), e restituisce il materiale di **replay**: gli episodi attivi in ordine di nascita, pronti da rimescolare nelle `seqs` di `impara_predizione`. Il replay è la via che densifica le letture per indirizzo — il carico che il canale episodico richiede (vedi `sonda_scala_n32`).
+Bidirectional message broker between scratchpad traces and the Store. Traces are `h` vectors without symbols: the archivable episode is the window that produced them, captured at the boundary.
 
-Il buffer del giorno è in RAM: un processo che muore prima del sonno perde gli episodi non consegnati. Copre il percorso a fence; la variante `mem_gate` non è ancora agganciata. Il ritmo veglia/sonno (quando dormire) non è compito di questo modulo: vive nell'organismo (`mimo/cervello/`).
+- `Gateway(store)` — the broker is built over an existing Store.
+- `wake(ids, surprise, pad, scratchpad)` — records as episodes of the day the lived windows that left traces beyond the episode boundary (always traced). The choice "what deserves memory" remains the scratchpad's (its quartile fence): here the only question is *did this window write?*. Episodes are raw symbols, no interpretation.
+- `sleep(recent=None)` — delivers episodes to the archive (`kind='episode'` records; observing the same symbols again in the world is a true confirmation, decided by identity), decays never-reinforced episodes (`forget`), and returns **replay** material: active episodes in birth order, ready to be reshuffled into the `seqs` of `learn_prediction`. Replay is the path that densifies address reads — the load required by the episodic channel (see `probe_scaling_n32`).
 
-## Requisiti
+The day buffer is in RAM: a process that dies before sleep loses undelivered episodes. It covers the fence path; the `mem_gate` variant is not connected yet. The wake/sleep rhythm (when to sleep) is not this module's task: it lives in the organism (`mimo/cervello/`).
+
+## Requirements
 
 - Python 3.8+
 - [PyTorch](https://pytorch.org/get-started/locally/)
@@ -126,133 +117,133 @@ pip install torch
 
 ### GPU
 
-Con una scheda NVIDIA basta passare `device='cuda'` a `impara_predizione`. Serve una build di PyTorch con CUDA adatta al driver e alla scheda, ad esempio per una GTX 1050 Ti con driver CUDA 12.4:
+With an NVIDIA card it is enough to pass `device='cuda'` to `learn_prediction`. You need a PyTorch build with CUDA appropriate for the driver and card, for example for a GTX 1050 Ti with CUDA 12.4 driver:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
 ```
 
-Il batch si adatta da solo alla VRAM libera (vedi `impara_predizione`): non serve sceglierlo a mano.
+The batch adapts by itself to free VRAM (see `learn_prediction`): there is no need to choose it by hand.
 
-## Esempio d'uso
+## Usage example
 
-Da eseguire dalla cartella che **contiene** `murlen/`:
+Run from the directory that **contains** `murlen/`:
 
 ```python
 from murlen.model import MultiUniverse, param_count
-from murlen.ponte import vocab_da_sequenze, impara_predizione
+from murlen.bridge import vocab_from_sequences, learn_prediction
 
-# sequenze di simboli
+# symbol sequences
 seqs = [[12, 40, 40, 7, 3], [12, 40, 9, 7], [5, 3, 12, 40]]
 
-vocab, n_vocab = vocab_da_sequenze(seqs)
+vocab, n_vocab = vocab_from_sequences(seqs)
 core = MultiUniverse(n_vocab, K=3, comm=True)
-print(param_count(core), "parametri")
+print(param_count(core), "parameters")
 
-storico, testa = impara_predizione(core, seqs, vocab, passi=50, batch=2)
-print("loss iniziale", storico[0], "-> finale", storico[-1])
+history, head = learn_prediction(core, seqs, vocab, steps=50, batch=2)
+print("initial loss", history[0], "-> final", history[-1])
 ```
 
-Memoria:
+Memory:
 
 ```python
 from murlen.store import Store
 
-st = Store("memoria.jsonl")
-r = st.add("trasformazione", "alternanza", {"da": 9, "a": 1}, "osservazione")
-st.conferma(r)
-st.conferma(r)  # -> consolidata
+st = Store("memory.jsonl")
+r = st.add("transformation", "alternation", {"from": 9, "to": 1}, "observation")
+st.confirm(r)
+st.confirm(r)  # -> consolidated
 print(st.audit())
 ```
 
-## Test
+## Tests
 
-Dalla cartella che contiene `murlen/`:
+From the directory containing `murlen/`:
 
 ```bash
 pip install pytest
-python -m pytest murlen/tests          # test
-python murlen/tests/bench.py [cuda]    # tempo per passo di training (CPU o GPU)
+python -m pytest murlen/tests          # tests
+python murlen/tests/bench.py [cuda]    # time per training step (CPU or GPU)
 ```
 
-`tests/dati/riferimento_ponte.json` contiene lo storico della loss del codice prima delle ottimizzazioni: `test_stesso_risultato_di_prima` verifica che l'apprendimento non sia cambiato. I test in `test_gpu.py` vengono saltati se CUDA non è disponibile.
+`tests/data/reference_bridge.json` contains the loss history of the code before optimizations: `test_same_result_as_before` verifies that learning has not changed. Tests in `test_gpu.py` are skipped if CUDA is not available.
 
-Gli script `tests/universi_*.py` e `confronto_init.py` non sono test di regressione ma **esperimenti di misura** con ablazioni (sono lenti, vanno su GPU): `universi_dialogo.py` la cooperazione (curriculum sul dialogo; zittire la comm deve costare), `universi_chiave.py` la memoria a lungo raggio, `universi_catena.py` il reasoning a catena, `universi_gate.py` la scrittura a gate appreso del foglietto, `universi_ruoli.py` la specializzazione, `universi_libro.py` e `universi_libro_finestre.py` la misura su libri veri, `universi_parlano.py` e `universi_oltre_finestra.py` le varianti sintetiche, `confronto_init.py` il confronto `learned`/`projected`. `universi_prosegui.py` e `universi_dialogo_prosegui.py` continuano l'allenamento da un checkpoint salvato; `sonda_ponte_testo.py` misura il ponte curriculum→testo vero (formazione del canale su fatti sintetici, poi continuazione su libri: sopravvivenza del canale e delta sulle ablazioni); `disseziona_esplosione.py` rilegge offline il batch congelato di un'espolsione di gradiente catturata in training; `riferimento.py` rigenera il baseline della regressione (solo sul codice di riferimento). I risultati stanno in `tests/dati/*.txt`.
+The `tests/universes_*.py` scripts and `compare_init.py` are not regression tests but **measurement experiments** with ablations (they are slow and run on GPU): `universes_dialogue.py` cooperation (curriculum on dialogue; muting comm must cost), `universes_key.py` long-range memory, `universes_chain.py` chain reasoning, `universes_gate.py` learned-gate scratchpad writing, `universes_roles.py` specialization, `universes_book.py` and `universes_book_windows.py` measurement on real books, `universes_talk.py` and `universes_beyond_window.py` the synthetic variants, `compare_init.py` the `learned`/`projected` comparison. `universes_continue.py` and `universes_dialogue_continue.py` continue training from a saved checkpoint; `probe_text_bridge.py` measures the curriculum→real-text bridge (channel formation on synthetic facts, then continuation on books: channel survival and ablation deltas); `dissect_explosion.py` rereads offline the frozen batch of a gradient explosion captured in training; `reference.py` regenerates the regression baseline (only on reference code). Experiments print measurements to stdout; checkpoints and artifacts are written under `tests/data/`.
 
-## Cosa MURLEN non fa
+## What MURLEN does not do
 
-- Non legge file audio, immagini o video: servono simboli già estratti.
-- Non genera testo, audio o video: prevede solo il simbolo successivo.
-- Non segmenta le sequenze in parole e non scopre regole in automatico: `store.py` fornisce la memoria e `gateway.py` la riempie di **episodi** (le finestre che hanno lasciato tracce); le *regole* restano da scrivere dall'esterno.
+- It does not read audio, image or video files: symbols must already be extracted.
+- It does not generate text, audio or video: it only predicts the next symbol.
+- It does not segment sequences into words and does not discover rules automatically: `store.py` provides memory and `gateway.py` fills it with **episodes** (the windows that left traces); *rules* remain to be written from outside.
 
-## Problemi noti
+## Known issues
 
-- **`cresci()` e optimizer**: dopo una `cresci()` chiamata a mano l'optimizer va ricreato, perché i nuovi parametri non sono inclusi. Con `vigilanza` lo fa `impara_predizione` da sola.
-- **`Store.add`**: una regola dimenticata o declassata che viene riosservata non torna attiva.
-- **Universi e training**: con `tempo=0` `impara_predizione` non allena gli universi (vedrebbero il simbolo da indovinare). Con `K>1` il default è già `tempo=64`; un modello nato con `K=1` li ottiene con `cresci()`, salvo `comm=False`/`tempo=0` scelti alla creazione.
-- **Comunicazione fra universi**: su next-symbol puro (sintetico e libri veri in 3 lingue) `lam` impara a scendere e zittirla non cambia la loss — il canale esiste ma non serve (`tests/universi_libro.py`, `universi_parlano.py`). Sul compito a catena — ogni giunzione aggiorna lo stato che serve alla successiva — zittirla **più che raddoppia** l'errore sulle giunzioni (0.17→0.42): quando lo stato evolve e va passato fra passi d'inferenza, la cooperazione è il canale portante, non un'opzione (`tests/universi_catena.py`).
-- **`z` non trasporta fatti discreti**: lo stato porta continuità locale oltre il contesto, ma informazione discreta a lungo raggio no — misurato su compiti a chiave, marche e dialogo. `z` è memoria di lavoro, non archivio: il trasporto dei fatti è del **foglietto**, misurato su uno e due fatti legati insieme (dialogo: 1a giunzione di finestra 2 sotto il caso solo col foglietto — 1.27 vs 1.39 a fatto singolo, 2.61 vs 2.77 con binding a due; dimenticarlo o spegnerne `lam` la riporta sopra il caso). Serve allenamento a curriculum e passi sufficienti (`tests/universi_dialogo.py` — fatto singolo, `tests/universi_dialogo_prosegui.py` — binding a due). Con la scrittura a gate appreso (`mem_gate`) il positivo si replica su due seed: 1a giunzione 2.09–2.60 contro caso 2.773, e spegnere il foglietto la riporta a ~3.0-3.2 (`tests/universi_gate.py`).
-- **Ruoli degli universi**: nessuna specializzazione pulita (né per lingua né per partito), ma sul dialogo compaiono effetti selettivi per tipo di risposta — per esempio zittire un universo dimezza la loss di una giunzione specifica e la peggiora su un'altra. Differenziazione funzionale embrionale, non ruoli (`tests/universi_ruoli.py`).
-- **Il canale non si trasferisce al testo vero da solo**: formato su fatti sintetici col curriculum a prefisso (`sonda_ponte_testo`), il foglietto raggiunge l'indirizzamento da oracolo (`prima` 0.024 su ~1400 chiavi, separazione corretta nelle ablazioni) — ma continuando il training su libri veri il canale muore (0.024→8.7, dimenticanza catastrofica dell'indirizzamento) e le ablazioni sul testo mostrano delta nulli: la predizione del simbolo successivo è quasi sempre determinata localmente, le posizioni dove il retrieval servirebbe sono troppo sparse per sostenere il segnale. La memoria episodica funziona meccanicamente, ma la domanda di retrieval va costruita — non emerge dalla lettura passiva. Nota a margine: in quel compito `z` risulta ininfluente (`senza-z` identico a intatto) — il trasporto è tutto del foglietto.
-- **Reasoning a catena**: misurato positivo — ogni giunzione produce lo stato per la successiva; il foglietto trasporta lo stato *calcolato* oltre il confine (1a giunzione di finestra 2: 2.24 vs caso 2.77; dimenticato: 3.2-3.8) e la catena prosegue in finestra 2 (giunzioni 0.17). È il livello più basso di inferenza multi-passo, ma è verificato (`tests/universi_catena.py`, `universi_prosegui.py`).
-- **Su testo vero gli organi non servono (ancora)**: su finestre consecutive di libri in 3 lingue (1000 passi, caratteri), portare z+foglietto non aiuta e anzi costa un filo (+0.005-0.02). Verdetto ora solido: con il foglietto allenato dentro il forward `lam` **scende** da solo (~0.075→0.056) — dove le tracce sono ridondanti rispetto all'encoder il modello stesso chiude l'organo. Coerente col quadro: i meccanismi si accendono su compiti con fatti che ritornano; sul testo naturale a questa scala il segnale memoria è debole (`tests/universi_libro_finestre.py`, `universi_libro.py`).
+- **`grow()` and optimizer**: after a manually called `grow()` the optimizer must be recreated, because new parameters are not included. With `vigilance`, `learn_prediction` does it by itself.
+- **`Store.add`**: a forgotten or demoted rule that is observed again does not become active.
+- **Universes and training**: with `block_size=0`, `learn_prediction` does not train universes (they would see the symbol to guess). With `K>1` the default is already `block_size=64`; a model created with `K=1` obtains them with `grow()`, unless `comm=False`/`block_size=0` were chosen at creation.
+- **Communication among universes**: on pure next-symbol prediction (synthetic data and real books in 3 languages) `lam` learns to decrease and muting it does not change loss — the channel exists but is not needed (`tests/universes_book.py`, `universes_talk.py`). On the chain task — every junction updates the state needed by the next one — muting it **more than doubles** error on junctions (0.17→0.42): when state evolves and must be passed between inference steps, cooperation is the load-bearing channel, not an option (`tests/universes_chain.py`).
+- **`z` does not carry discrete facts**: state carries local continuity beyond the context, but not long-range discrete information — measured on key, mark and dialogue tasks. `z` is working memory, not an archive: fact transport belongs to the **scratchpad**, measured on one and two facts bound together (dialogue: first junction of window 2 below chance only with the scratchpad — 1.27 vs 1.39 for a single fact, 2.61 vs 2.77 with two-fact binding; forgetting it or turning off its `lam` brings it back above chance). Curriculum training and sufficient steps are needed (`tests/universes_dialogue.py` — single fact, `tests/universes_dialogue_continue.py` — two-fact binding). With learned-gate writing (`mem_gate`) the positive result replicates on two seeds: first junction 2.09–2.60 against chance 2.773, and turning off the scratchpad brings it back to ~3.0-3.2 (`tests/universes_gate.py`).
+- **Universe roles**: no clean specialization (neither by language nor by party), but on dialogue selective effects appear by response type — for example muting one universe halves loss on a specific junction and worsens it on another. Embryonic functional differentiation, not roles (`tests/universes_roles.py`).
+- **The channel does not transfer to real text by itself**: formed on synthetic facts with the prefix curriculum (`probe_text_bridge`), the scratchpad reaches oracle-level addressing (`first` 0.024 over ~1400 keys, correct separation in ablations) — but continuing training on real books kills the channel (0.024→8.7, catastrophic forgetting of addressing) and ablations on text show null deltas: next-symbol prediction is almost always locally determined, and positions where retrieval would be needed are too sparse to sustain the signal. Episodic memory works mechanically, but demand for retrieval must be built — it does not emerge from passive reading. Side note: in that task `z` is irrelevant (`without-z` identical to intact) — transport is entirely the scratchpad's.
+- **Chain reasoning**: measured positive — every junction produces state for the next one; the scratchpad carries the *computed* state beyond the boundary (first junction of window 2: 2.24 vs chance 2.77; forgotten: 3.2-3.8) and the chain continues in window 2 (junctions 0.17). It is the lowest level of multi-step inference, but it is verified (`tests/universes_chain.py`, `universes_continue.py`).
+- **On real text the organs are not useful (yet)**: on consecutive windows of books in 3 languages (1000 steps, characters), carrying z+scratchpad does not help and indeed costs slightly (+0.005-0.02). The verdict is now solid: with the scratchpad trained inside forward, `lam` **decreases** by itself (~0.075→0.056) — where traces are redundant with respect to the encoder, the model itself closes the organ. Consistent with the picture: mechanisms activate on tasks with recurring facts; on natural text at this scale the memory signal is weak (`tests/universes_book_windows.py`, `universes_book.py`).
 
-## Costanti di default
+## Default constants
 
-| Nome | Valore | Cosa vuol dire |
+| Name | Value | Meaning |
 |---|---|---|
-| `D` | 384 | Ogni simbolo viene rappresentato con 384 numeri, come una "descrizione" del simbolo. Più è grande, più sfumature può cogliere, ma serve più memoria. |
-| `M` | 32 | Ogni universo ha 32 "caselle" in cui tiene il suo stato, come 32 appunti. |
-| `NHEAD` | 8 | Quando guarda la sequenza, la rete osserva 8 aspetti diversi contemporaneamente, come 8 paia di occhi che cercano cose diverse. |
-| `CTX` | 1024 | Quanti simboli vede insieme al massimo. |
-| `ENC_LAYERS` | 8 | L'encoder è fatto di 8 strati uno sopra l'altro: ogni strato rielabora ciò che ha capito quello sotto. |
-| `T_DEFAULT` | 4 | Ogni universo "ripensa" 4 volte a ciò che ha visto prima di dare la risposta. |
-| `TEMPO_UNIVERSI` | 64 | Con `K>1` la sequenza viene elaborata a blocchi di 64 simboli; lo stato `z` passa da un blocco al successivo. |
-| `MEM_CAP` | 256 | Quante tracce tiene al massimo il foglietto episodico; le più vecchie cadono. Sovrascrivibile col parametro `mem_cap` del costruttore. |
-| `JITTER` | 0.1 | Durante l'addestramento ogni universo riceve l'input con un 10% di rumore diverso. Così gli universi non diventano copie identiche (con 0 collassano). |
+| `D` | 384 | Every symbol is represented with 384 numbers, like a "description" of the symbol. The larger it is, the more nuance it can capture, but more memory is needed. |
+| `M` | 32 | Every universe has 32 "boxes" in which it keeps its state, like 32 notes. |
+| `NHEAD` | 8 | When looking at the sequence, the network observes 8 different aspects simultaneously, like 8 pairs of eyes looking for different things. |
+| `CTX` | 1024 | How many symbols it sees together at most. |
+| `ENC_LAYERS` | 8 | The encoder is made of 8 layers one above the other: every layer reprocesses what the one below understood. |
+| `T_DEFAULT` | 4 | Every universe "rethinks" what it saw 4 times before answering. |
+| `UNIVERSE_BLOCK_SIZE` | 64 | With `K>1` the sequence is processed in blocks of 64 symbols; state `z` passes from one block to the next. |
+| `MEM_CAP` | 256 | How many traces the episodic scratchpad holds at most; the oldest ones fall out. Overridable with the constructor parameter `mem_cap`. |
+| `JITTER` | 0.1 | During training every universe receives input with 10% different noise. Thus universes do not become identical copies (with 0 they collapse). |
 
-## Dimensionamento
+## Sizing
 
-| Dati | Consiglio |
+| Data | Advice |
 |---|---|
-| Pochi (migliaia o milioni di simboli) | Modello più piccolo, per esempio `d=256` e `enc_layers=4`. Così com'è imparerebbe a memoria invece di capire le regole. |
-| Tanti (centinaia di milioni) | I valori di default vanno bene. |
+| Little (thousands or millions of symbols) | Smaller model, for example `d=256` and `enc_layers=4`. As it is, it would learn by heart instead of understanding rules. |
+| Lots (hundreds of millions) | Default values are fine. |
 
-## Capacità: misurate vs dichiarate
+## Capacity: measured vs declared
 
-Sweep `tests/scala.py`: 12 assi × 3 valori × 2 seed, compito 200 fatti a distanza 200, L=1024, 120 passi. `ce_ric` è la loss sulle posizioni dei fatti da richiamare (default 7.142). Carico breve: contano le differenze grandi, non i valori assoluti.
+Sweep `tests/scale.py`: 12 axes × 3 values × 2 seeds, task with 200 facts at distance 200, L=1024, 120 steps. `ce_recall` is loss on positions of facts to recall (default 7.142). Short load: large differences count, not absolute values.
 
-| Parametro | Misura (`ce_ric`) | Verdetto |
+| Parameter | Measurement (`ce_recall`) | Verdict |
 |---|---|---|
-| `ctx` | 256→7.48, 1024→7.14, 2048→6.96 | Unico ginocchio netto: sotto la distanza dei fatti costa. Oltre il doppio, guadagno modesto |
-| `K` | 1→7.01, 2→7.14, 8→6.58 | Più voci aiutano il richiamo: miglior `ce_ric` dello sweep |
-| `lr` | 1e-4→6.55, 3e-4→7.14, 1e-3→7.04 | Basso paga sul richiamo |
-| `clip` | 0.5→6.63, 1→7.14, 4→6.84 | Stretto paga. In `ponte.py` il soffitto ora esce dal fence dei quartili sulle norme osservate (`NORME_STORIA=200`), non da un numero |
-| `d` | 96→6.73, 384→7.14, 768→7.44 | A 120 passi il grosso impara più lento, non meglio. A 840 passi (`sonda_vigilanza`) d=96 raggiunge ~0.5 come d=384: lentezza, non saturazione |
-| `enc_layers`, `m`, `nhead`, `T`, `tempo`, `jitter` | spread ~0.1–0.6 | Piatti o rumorosi a questo carico |
-| `MEM_CAP` | identico a ogni valore | Il FIFO è verificato lato scrittura: 8/32/64/121 tracce ai rispettivi cap. Sul costo: il lettore indirizzato ora esiste (sonda_scala_indirizzo, 2000 passi) — la misura di costo va rifatta su quel carico |
+| `ctx` | 256→7.48, 1024→7.14, 2048→6.96 | Only clear knee: below fact distance it costs. Beyond double, modest gain |
+| `K` | 1→7.01, 2→7.14, 8→6.58 | More voices help recall: best `ce_recall` of the sweep |
+| `lr` | 1e-4→6.55, 3e-4→7.14, 1e-3→7.04 | Low pays on recall |
+| `clip` | 0.5→6.63, 1→7.14, 4→6.84 | Tight pays. In `bridge.py` the ceiling now comes from the quartile fence over observed norms (`GRAD_NORM_HISTORY=200`), not from a number |
+| `d` | 96→6.73, 384→7.14, 768→7.44 | At 120 steps the large model learns more slowly, not better. At 840 steps (`probe_vigilance`) d=96 reaches ~0.5 like d=384: slowness, not saturation |
+| `enc_layers`, `m`, `nhead`, `T`, `block_size`, `jitter` | spread ~0.1–0.6 | Flat or noisy at this load |
+| `MEM_CAP` | identical at every value | FIFO is verified on the writing side: 8/32/64/121 traces at the respective caps. On cost: the addressed reader now exists (probe_address_scaling, 2000 steps) — the cost measurement must be redone on that load |
 
-Sonde dedicate (`tests/sonda_*.py`, risultati in `tests/dati/`):
+Dedicated probes (`tests/probe_*.py`, measurements printed to stdout):
 
-- **`sonda_campo` / `sonda_campo_libro`** — il bordo di finestra esiste (posizioni iniziali più sorprendenti), ma su testo vero `z`+foglietto lo compensano del tutto (gap residuo ~0). `ctx` resta una taglia di nascita: nessuna crescita in vita giustificata dalla misura.
-- **`sonda_sviluppo`** — E1: un modello nato K=1 impara più in fretta di uno nato K=3 (1.53 vs 1.75); la vigilanza non è mai scattata perché la loss era già bassa. E2: il gap d=96/d=384 a 340 passi (1.07) si chiude a 840 — nessuna saturazione strutturale misurata.
-- **`sonda_vigilanza`** — la vigilanza a soglia assoluta è cieca alla saturazione: la loss scende sotto la mediana di warmup e ci resta, mai scattata. Il segnale giusto sarebbe lo stallo (pendenza): separabile — plateau Q3=0.09 vs apprendimento Q1=0.15 — ma va testato su un carico dove la saturazione esiste davvero.
-- **`sonda_memcap` / `sonda_lettore` / `sonda_lettore_min` / `sonda_lettore_libro`** — il lettore del foglietto a 500 passi: **non si forma** su compiti-esame (piatto a 1–60 fatti, fence o gate appreso, diretto o curriculum) né su testo vero alle posizioni di riuso (2.935 ≈ 2.934 ≈ 2.935). Verdetto poi ribaltato dalla sonda di scala: era tempo, non struttura (vedi `sonda_scala_indirizzo`).
-- **`sonda_lettore_fattori`** — quando nasce il lettore *posizionale*: la variabile decisiva è **quante volte lo stesso fatto viene letto per episodio**. Uso fitto → lettura di contenuto sempre; uso singolo → mai (intatto ≈ episodio-1). Curriculum irrilevante, binding arbitrario costa ma non uccide.
-- **`sonda_lettore_densita`** — il ginocchio è **basso**: senza curriculum, copia si legge già a 2 letture/fatto (0.01 vs 1.61/4.84), tabella arbitraria a 4 (0.10 vs 2.71/5.69); a 1-2 letture è piatto o incipiente. Conclusione: il libro piatto non dipende dalla densità di riuso — alle posizioni di riuso il testo è prevedibile dal contesto locale, la memoria non è load-bearing e il canale non riceve gradiente. Il lettore nasce solo dove la traccia è l'unica via alla predizione.
-- **`sonda_lettore_molti` / `sonda_lettore_indirizzo` / `sonda_pressione_indirizzo`** — il recall **indirizzato** (cercare il fatto per marca, non per posizione): a 500 passi non emerge mai — né con marche dedicate senza ambiguità, né sotto pressione massima (~63 letture/fatto, metà della loss sulle giunzioni). Le uniche vie che emergono: slot posizionale a fatto unico, induzione in-window, tabella piccola in `z` (multi-fatto ciclico, 0.58 senza foglietto). Sulle **prime occorrenze** per finestra — le uniche posizioni load-bearing — risposta al caso in ogni ablazione.
-- **`sonda_scala_indirizzo`** — **il ribaltamento**: stesso compito indirizzato a N=8, ma 2000 passi invece di 500. Sulle prime occorrenze: intatto **0.41** vs caso 3.0, svuotato 3.82, episodio-1 6.81 (tracce sbagliate → risposta sicura e sbagliata: recall veramente a contenuto), senza-z 0.39 (è il foglietto, non z). Verdetto: il canale indirizzato **esiste** — costa ~4× il training della lettura posizionale; tutti i "non nasce" precedenti erano sotto-allenati, non strutturali.
-- **`sonda_lettore_lungo`** — il test sul mondo vero: 14 romanzi lunghi (~10.5M caratteri), pezzi da 8 finestre, d=384/8layers, **2000 passi**, 752 posizioni di riuso oltre CAMPO (87% deterministico). Risultato: **piatto** — il riuso deterministico è già prevedibile dai pesi (CE 0.78 con o senza memoria), e le posizioni dove la traccia è l'unica via sono troppo rare per fatto (~1-2 letture) per allenare il canale. **Verdetto finale della serie**: il lettore esiste e sa leggere a contenuto, ma il carico naturale del testo non lo allena — il riuso o è prevedibile o non si ripete abbastanza. Per MIMO: la memoria si allena col comportamento sul testo (ri-letture, interrogazioni), non col testo in fila.
-- **`sonda_saturazione_vera`** — nessuna saturazione strutturale a nessun corpo: anche **d=96** forma il recall indirizzato (prima 0.86 vs caso 3.0); e a d=192 la lettura è quasi perfetta (0.003, episodio-1 9.33). Trovata però una **divisione del lavoro emergente**: a d=96 z e foglietto cooperano (togliere z costa più che togliere il foglietto); a d≥192 il foglietto si specializza e z diventa ridondante.
-- **`sonda_replay`** — il ciclo veglia/sonno degli organi sul muro N=32: veglia in eval + notti con replay dallo Store. **Verdetto negativo e istruttivo**: replay verbatim = catastrophic forgetting + memorizzazione (`prima` 6.6, peggio del caso 3.0 — il controllo fresco resta 3.008). I pesi memorizzano gli episodi ripetuti e la memorizzazione *toglie* pressione al canale di lettura: le risposte vengono dai pesi, non dalla traccia. Il replay che serve è la re-interrogazione, non la ri-lettura identica.
-- **`sonda_scala_n32`** — **il primo muro di capacità misurato**: a parità di tutto (d=384, 2000 passi, ~480 letture indirizzate/episodio), il lettore nasce a N=8 (~63 letture/fatto) ma **non a N=32** (~15/fatto). Il vincolo è la **densità per indirizzo**, non l'aggregato: il canale si allena solo se lo stesso fatto viene interrogato molte volte. È esattamente la geometria dei libri (molti fatti × 1-2 letture) — il motivo profondo per cui il testo naturale non accende il lettore.
-- **`sonda_densita_n32` + `check_copertura` / `check_distinzione` / `check_firme`** — la confutazione della diagnosi precedente: a N=32 con ~60 letture/fatto il lettore resta piatto (`prima` 3.105 ≈ caso) — **non** era densità. Le tre misure scompongono il muro: il fence affama sotto novità uniforme (2-5 fatti su 32 tracciati), la scrittura per distanza-dal-buffer alluviona (255/finestra vs `MEM_CAP`), e la firma `h` per-fatto è reale ma troppo debole per indirizzare (4.9% vs caso 3.1%).
-- **`sonda_coppia` / `check_coppia`** — **il muro N=32 rotto**: scrittura indicizzata dal binding della coppia di simboli `(s_{p-1}, s_p)` (130 tracce/episodio, copertura completa) + `lam` init 1.0 + 2000 passi → `prima` **1.945** vs caso 2.996, svuotato 3.624, episodio-1 5.501, senza-z 1.942 — separazione tre-vie pulita: il foglietto trasporta binding fatto-specifici per indirizzo, `z` ininfluente. La catena misurata: copertura, chiavi trovabili, gate aperto (l'init muto si richiude da solo — trappola di bootstrap), tempo (l'indirizzamento cristallizza oltre i 500 passi) — **tutti e quattro necessari insieme**: per questo ogni sonda singola vedeva un muro.
-- **`check_decode`** — la mappa del muro chiusa a oracoli: indirizzamento perfetto sulle tracce-`h` **peggiora** `prima` (6.9–15.4 vs intatto 1.464 — il collo non era l'indirizzo), e nemmeno `emb(v)` iniettato decodifica (3.9): il canale è un codec co-appreso, il formato del valore era il collo. Con `simbolo=True` (valore `emb(s_p)`) il muro cede quasi a zero: `prima` **0.030 e 0.043 su due semi** (caso 2.996), svuotato 3.8/3.4, episodio-1 9.8/8.5, senza-z 0.27/0.18 — e gli oracoli restano **sopra** l'intatto (0.55/0.23): l'indirizzamento appreso batte quello perfetto scritto a mano.
-- **`check_decode` in scala (`n<N>`/`cap<N>`)** — `simbolo` regge fin dove il buffer tiene le tracce: N=64 `prima` **0.060**; a N=128 con `cap=256` il muro torna (`prima` 3.049 ≈ caso — le ~700 coppie/episodio fanno girare il buffer tre volte). Con `mem_cap=1024` le tracce restano tutte e gli oracoli tornano a decodificare (`oracolo-emb` **0.099**, `oracolo-mark` **0.121**, righe-mark in tutti i 3 stream vs 1/3), ma il canale appreso resta senza passi (2.610, ginocchio tardivo iniziato a ~1850). A **4000 passi** il ginocchio completa: `prima` **0.075**, `lam` 1.587, `oracolo-emb` 0.000, `oracolo-mark` 0.025 — l'indirizzamento appreso quasi pareggia l'oracolo su ~700 chiavi. Verdetto: a N=128 il soffitto era **capienza + budget di training**, non architettura; il ginocchio si sposta in avanti con N (costo di training crescente). Su testo vero (`universi_libro_finestre sim`): il foglietto resta quasi ininfluente — il transformer con il carry gestisce già la recency dei libri.
-- **`check_decode` a N=256 (`aperto<N>`)** — il ginocchio non arriva in 6000 passi, in nessuno dei due regimi provati. A gate libero (`cap=2048`): il modello impara a **chiuderlo** — `lam` sale a 1.03 nei primi ~1000 passi, poi discesa monotona fino a 0.819; spirale assorbente (retrieval immaturo su ~1400 chiavi → il canale peggiora la loss → il gate si abbassa → meno gradiente al retrieval → stato irreversibile). A eval tutto al caso, `oracolo-emb` 3.110 incluso: col gate quasi spento anche il valore perfetto iniettato viene soppresso. A gate forzato aperto (`lam_aperto=6000` — nuovo arg di `allena`: `foglio.lam` bloccato ≥1 nei primi N passi, esposto in `check_decode` come `aperto<N>`): plateau identico (loss ~6.03 piatta, `lam` fissata a 1.000), eval identica al caso, `oracolo-emb` 3.210 — nemmeno la testa ha imparato a leggere dal canale. Verdetto: la chiusura del gate era **sintomo**, non causa — il collo a N=256 è la *formazione* dell'indirizzamento da freddo, non gate, capienza o budget.
-- **`check_decode` con curriculum (`curr`)** — **N=256 rotto, col numero migliore della serie**: 4 fasi da 1500 passi con `n_ep` 32→64→128→256 (prefisso ordinato, arg `n_ep`/`pref` di `dati`: ogni fase è il task esatto a quel N dentro lo stesso spazio di 256 simboli) → `prima` **0.025**, `lam` 1.489, svuotato 4.10, episodio-1 13.3, senza-z 0.025 — e l'indirizzamento appreso **pareggia l'oracolo** (0.025) su ~1400 chiavi. La fase 4 entra con uno spike a 17.7 (128 marche nuove + densità per fatto dimezzata a 1×) e lo riassorbe a 3.04: l'estensione incrementale funziona dove il trasferimento a freddo fallisce — le emb nuove vengono incorporate dal gradiente continuo. Variante a sottoinsiemi casuali di marche (no `pref`): fallimento attivo, peggio del baseline — marche imprevedibili rendono il compito diverso e più duro. Verdetto della serie: il soffitto di scala non è **mai** stato architetturale — né capienza, né gate, né indirizzamento; è la formazione da freddo, e il curriculum la risolve.
-- **`sonda_trasferimento` (era `simbolo`)** — il canale **non è agnostico**: train a N=32 (controllo `prima` 0.035, replica del 0.030), eval su marche mai viste (righe emb consistenti ma non allenate) → `prima` **sopra** il caso (N=64: 4.72, N=128: 4.93 — la metà-query appresa è tarata sulla geometria delle emb allenate: un'emb casuale recupera la traccia *sbagliata* con sicurezza). Il binding resta legato all'identità dei simboli noti — il limite è nell'appreso, non nella scala. Trovata anche la **fragilità d'init**: a n=1279 il canale non si è formato affatto (plateau a 1.75, `lam` 1.04); a n=474 — stesso stream di init del run da 0.030 — replica identica (0.035). Il ginocchio che forma il canale è il *secondo*: `lam` scende sotto 1 nel primo plateau, poi risale mentre il richiamo cristallizza.
-- **`sonda_saturazione`** — sul compito a richiami nessun corpo migliora (anzi degrada): limite del compito/canale, non della taglia. La saturazione strutturale non è misurabile su questo carico.
-- **`scala_store`** — `M_CONSOLIDA=2` è il ginocchio misurato: precisione 1.0, tutti i fatti ricorrenti consolidati, niente rumore.
+- **`probe_field` / `probe_book_field`** — the window boundary exists (initial positions more surprising), but on real text `z`+scratchpad fully compensate it (residual gap ~0). `ctx` remains a birth size: no growth in life justified by measurement.
+- **`probe_development`** — E1: a model born K=1 learns faster than one born K=3 (1.53 vs 1.75); vigilance never fired because loss was already low. E2: the d=96/d=384 gap at 340 steps (1.07) closes at 840 — no measured structural saturation.
+- **`probe_vigilance`** — absolute-threshold vigilance is blind to saturation: loss falls below the warmup median and stays there, never firing. The right signal would be stalling (slope): separable — plateau Q3=0.09 vs learning Q1=0.15 — but it must be tested on a load where saturation really exists.
+- **`probe_memcap` / `probe_reader` / `probe_reader_min` / `probe_reader_book`** — the scratchpad reader at 500 steps: **does not form** on exam tasks (flat at 1–60 facts, fence or learned gate, direct or curriculum) nor on real text at reuse positions (2.935 ≈ 2.934 ≈ 2.935). Verdict later overturned by the scaling probe: it was time, not structure (see `probe_address_scaling`).
+- **`probe_reader_factors`** — when the *positional* reader is born: the decisive variable is **how many times the same fact is read per episode**. Dense use → content reading always; single use → never (intact ≈ episode-1). Curriculum irrelevant, arbitrary binding costs but does not kill.
+- **`probe_reader_density`** — the knee is **low**: without curriculum, copying is already readable at 2 reads/fact (0.01 vs 1.61/4.84), arbitrary table at 4 (0.10 vs 2.71/5.69); at 1-2 reads it is flat or incipient. Conclusion: the flat book result does not depend on reuse density — at reuse positions text is predictable from local context, memory is not load-bearing and the channel receives no gradient. The reader is born only where the trace is the only path to prediction.
+- **`probe_reader_many` / `probe_reader_address` / `probe_address_pressure`** — **addressed** recall (finding the fact by mark, not by position): at 500 steps it never emerges — neither with dedicated unambiguous marks, nor under maximum pressure (~63 reads/fact, half of loss on junctions). The only paths that emerge: positional slot with a single fact, in-window induction, small table in `z` (multi-fact cyclic, 0.58 without scratchpad). On **first occurrences** per window — the only load-bearing positions — chance response in every ablation.
+- **`probe_address_scaling`** — **the overturning**: same addressed task at N=8, but 2000 steps instead of 500. On first occurrences: intact **0.41** vs chance 3.0, emptied 3.82, episode-1 6.81 (wrong traces → confident wrong answer: truly content-based recall), without-z 0.39 (it is the scratchpad, not z). Verdict: the addressed channel **exists** — it costs ~4× the training of positional reading; all previous "it does not emerge" results were under-trained, not structural.
+- **`probe_reader_long`** — the real-world test: 14 long novels (~10.5M characters), pieces of 8 windows, d=384/8layers, **2000 steps**, 752 reuse positions beyond FIELD (87% deterministic). Result: **flat** — deterministic reuse is already predictable from weights (CE 0.78 with or without memory), and positions where the trace is the only path are too rare per fact (~1-2 reads) to train the channel. **Final verdict of the series**: the reader exists and can read by content, but the natural load of text does not train it — reuse is either predictable or does not repeat enough. For MIMO: memory is trained with behavior on text (re-readings, queries), not with text in a row.
+- **`probe_true_saturation`** — no structural saturation in any body: even **d=96** forms addressed recall (first 0.86 vs chance 3.0); and at d=192 reading is almost perfect (0.003, episode-1 9.33). However an **emerging division of labor** was found: at d=96 z and scratchpad cooperate (removing z costs more than removing the scratchpad); at d≥192 the scratchpad specializes and z becomes redundant.
+- **`probe_replay`** — the organ wake/sleep cycle on the N=32 wall: wake in eval + nights with replay from the Store. **Negative and instructive verdict**: verbatim replay = catastrophic forgetting + memorization (`first` 6.6, worse than chance 3.0 — the fresh control remains 3.008). Weights memorize repeated episodes and memorization *removes* pressure from the reading channel: answers come from weights, not from the trace. The replay needed is re-interrogation, not identical re-reading.
+- **`probe_scaling_n32`** — **the first measured capacity wall**: everything else equal (d=384, 2000 steps, ~480 addressed reads/episode), the reader emerges at N=8 (~63 reads/fact) but **not at N=32** (~15/fact). The constraint is **density per address**, not the aggregate: the channel trains only if the same fact is queried many times. This is exactly the geometry of books (many facts × 1-2 reads) — the deep reason natural text does not activate the reader.
+- **`probe_density_n32` + `check_coverage` / `check_distinction` / `check_signatures`** — refutation of the previous diagnosis: at N=32 with ~60 reads/fact the reader remains flat (`first` 3.105 ≈ chance) — it was **not** density. The three measurements decompose the wall: the fence starves under uniform novelty (2-5 facts out of 32 traced), writing by distance-from-buffer floods (255/window vs `MEM_CAP`), and the per-fact `h` signature is real but too weak to address (4.9% vs chance 3.1%).
+- **`probe_pair` / `check_pair`** — **the N=32 wall broken**: writing indexed by the symbol-pair binding `(s_{p-1}, s_p)` (130 traces/episode, complete coverage) + `lam` init 1.0 + 2000 steps → `first` **1.945** vs chance 2.996, emptied 3.624, episode-1 5.501, without-z 1.942 — clean three-way separation: the scratchpad carries fact-specific bindings by address, `z` irrelevant. The measured chain: coverage, findable keys, open gate (silent init closes by itself — bootstrap trap), time (addressing crystallizes beyond 500 steps) — **all four necessary together**: this is why every single probe saw a wall.
+- **`check_decode`** — the wall map closed with oracles: perfect addressing over `h` traces **worsens** `first` (6.9–15.4 vs intact 1.464 — the bottleneck was not address), and even injected `emb(v)` does not decode (3.9): the channel is a co-learned codec, value format was the bottleneck. With `symbol=True` (value `emb(s_p)`) the wall falls almost to zero: `first` **0.030 and 0.043 on two seeds** (chance 2.996), emptied 3.8/3.4, episode-1 9.8/8.5, without-z 0.27/0.18 — and oracles remain **above** intact (0.55/0.23): learned addressing beats perfect hand-written addressing.
+- **`check_decode` at scale (`n<N>`/`cap<N>`)** — `symbol` holds as far as the buffer holds traces: N=64 `first` **0.060**; at N=128 with `cap=256` the wall returns (`first` 3.049 ≈ chance — ~700 pairs/episode rotate the buffer three times). With `mem_cap=1024` all traces remain and oracles decode again (`oracle-emb` **0.099**, `oracle-mark` **0.121**, mark rows in all 3 streams vs 1/3), but the learned channel remains step-less (2.610, late knee started at ~1850). At **4000 steps** the knee completes: `first` **0.075**, `lam` 1.587, `oracle-emb` 0.000, `oracle-mark` 0.025 — learned addressing almost ties the oracle over ~700 keys. Verdict: at N=128 the ceiling was **capacity + training budget**, not architecture; the knee moves forward with N (increasing training cost). On real text (`universes_book_windows sim`): the scratchpad remains almost irrelevant — the transformer with carry already handles book recency.
+- **`check_decode` at N=256 (`open<N>`)** — the knee does not arrive in 6000 steps, in either regime tested. With free gate (`cap=2048`): the model learns to **close it** — `lam` rises to 1.03 in the first ~1000 steps, then descends monotonically to 0.819; absorbing spiral (immature retrieval over ~1400 keys → the channel worsens loss → the gate lowers → less gradient to retrieval → irreversible state). At eval everything at chance, including `oracle-emb` 3.110: with the gate almost off even injected perfect value is suppressed. With forced-open gate (`lam_open=6000` — new `train` arg: `scratchpad.lam` locked ≥1 in the first N steps, exposed in `check_decode` as `open<N>`): identical plateau (flat loss ~6.03, `lam` fixed at 1.000), eval identical to chance, `oracle-emb` 3.210 — not even the head learned to read from the channel. Verdict: gate closure was a **symptom**, not the cause — the bottleneck at N=256 is cold-start address *formation*, not gate, capacity or budget.
+- **`check_decode` with curriculum (`curr`)** — **N=256 broken, with the best number of the series**: 4 phases of 1500 steps with `n_ep` 32→64→128→256 (ordered prefix, `n_ep`/`pref` args of `make_data`: every phase is the exact task at that N inside the same space of 256 symbols) → `first` **0.025**, `lam` 1.489, emptied 4.10, episode-1 13.3, without-z 0.025 — and learned addressing **ties the oracle** (0.025) over ~1400 keys. Phase 4 enters with a spike at 17.7 (128 new marks + density per fact halved to 1×) and reabsorbs it to 3.04: incremental extension works where cold transfer fails — new embeddings are incorporated by continuous gradient. Variant with random subsets of marks (no `pref`): active failure, worse than baseline — unpredictable marks make the task different and harder. Series verdict: the scaling ceiling was **never** architectural — neither capacity, nor gate, nor addressing; it is cold-start formation, and curriculum solves it.
+- **`probe_transfer`** — the channel **is not agnostic**: train at N=32 (control `first` 0.035, replication of 0.030), eval on never-seen marks (consistent but untrained embedding rows) → `first` **above** chance (N=64: 4.72, N=128: 4.93 — the learned half-query is tuned to the geometry of trained embeddings: a random embedding retrieves the *wrong* trace confidently). Binding remains tied to the identity of known symbols — the limit is in what was learned, not in scale. **Init fragility** also found: at n=1279 the channel did not form at all (plateau at 1.75, `lam` 1.04); at n=474 — same init stream as the 0.030 run — identical replication (0.035). The knee that forms the channel is the *second* one: `lam` falls below 1 in the first plateau, then rises as recall crystallizes.
+- **`probe_saturation`** — on the recall task no body improves (indeed it degrades): limit of the task/channel, not of size. Structural saturation is not measurable on this load.
+- **`scale_store`** — `CONSOLIDATION_THRESHOLD=2` is the measured knee: precision 1.0, all recurring facts consolidated, no noise.

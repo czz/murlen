@@ -1,87 +1,73 @@
-"""gateway — la porta fra il foglietto e l'archivio.
+"""gateway — the door between the scratchpad and the archive.
 
-Message broker bidirezionale fra le tracce del
-foglietto e la memoria persistente (Store):
+Bidirectional message broker between scratchpad traces and
+persistent memory (Store):
 
-- `veglia`: una finestra vissuta che lascia tracce
-  nel foglietto (oltre al confine d'episodio, che
-  e' sempre tracciato) viene annotata come
-  episodio del giorno — simboli grezzi, nessuna
-  interpretazione;
-- `sonno`: gli episodi del giorno entrano
-  nell'archivio (Store), l'oblio corre su quelli
-  mai rinforzati, e gli episodi attivi tornano
-  come materiale di replay per il consolidamento.
+- `wake`: a lived window that leaves traces in the scratchpad
+  (beyond the episode boundary, which is always traced) is
+  recorded as an episode of the day — raw symbols, no
+  interpretation;
+- `sleep`: the day's episodes enter the archive (Store),
+  forgetting runs over those never reinforced, and active
+  episodes return as replay material for consolidation.
 
-Le tracce del foglietto sono vettori h senza
-simboli: l'episodio archiviabile e' la finestra
-che le ha prodotte, catturata al confine. La
-scelta di cosa merita memoria resta del
-foglietto (il suo fence dei quartili) — qui si
-chiede solo "questa finestra ha scritto?".
-Copre il percorso a fence; la variante a gate
-appreso (mem_gate) non e' ancora agganciata.
+Scratchpad traces are h vectors without symbols: the
+archivable episode is the window that produced them, captured
+at the boundary. The choice of what deserves memory remains
+the scratchpad's (its quartile fence) — here the only question
+is "did this window write?". It covers the fence path; the
+learned-gate variant (mem_gate) is not connected yet.
 
-Il buffer del giorno e' in RAM: un processo che
-muore prima del sonno perde gli episodi non
-ancora consegnati all'archivio.
+The day buffer is in RAM: a process that dies before sleep
+loses episodes not yet delivered to the archive.
 """
 
 
 class Gateway:
-    """Gateway <-> archivio (Store).
+    """Gateway <-> archive (Store).
 
-    `veglia` raccoglie gli episodi della giornata;
-    `sonno` li consegna all'archivio e restituisce
-    il materiale di replay."""
+    `wake` collects the episodes of the day; `sleep` delivers
+    them to the archive and returns replay material."""
 
     def __init__(self, store):
         self.store = store
-        self._giorno = []   # episodi vissuti, non
-                            # ancora consegnati
+        self._day = []   # lived episodes, not yet delivered
 
-    def veglia(self, ids, sorpresa, pad, foglio):
-        """Annota le finestre vissute (B,N) che
-        hanno lasciato tracce oltre al confine:
-        per ogni elemento del batch la scelta e'
-        quella del foglietto stesso. -> numero di
-        episodi annotati."""
-        s = sorpresa[:, 1:]
+    def wake(self, ids, surprise, pad, scratchpad):
+        """Record lived windows (B,N) that left traces beyond the
+        boundary: for each batch element the choice is the
+        scratchpad's own. -> number of episodes recorded."""
+        s = surprise[:, 1:]
         p = pad[:, 1:]
         if not s.numel():
             return 0
-        sel = foglio.scegli_valori(s, p)
+        sel = scratchpad.select_values(s, p)
         n0 = 0
         for b in range(ids.size(0)):
             if not bool(sel[b].any()):
                 continue
             n = int((~pad[b]).sum())
-            self._giorno.append(
-                ids[b, :n].tolist())
+            self._day.append(ids[b, :n].tolist())
             n0 += 1
         return n0
 
-    def sonno(self, recenti=None):
-        """Consegna gli episodi all'archivio
-        (ri-osservare lo stesso episodio nel
-        mondo = conferma vera, lo decide il
-        Store per identita' dei simboli), fa
-        decadere i mai-rinforzati e restituisce
-        il materiale di replay: gli episodi
-        attivi in ordine di nascita. `recenti`
-        passa il limite di ritenzione al
-        dimentica dello Store."""
-        for ep in self._giorno:
-            self.store.add('episodio', 'vissuto',
-                           {'simboli': ep},
+    def sleep(self, recent=None):
+        """Deliver episodes to the archive (observing the same
+        episode again in the world = true confirmation, decided
+        by the Store through symbol identity), decay never-
+        reinforced episodes, and return replay material: active
+        episodes in birth order. `recent` passes the retention
+        limit to the Store's forget."""
+        for ep in self._day:
+            self.store.add('episode', 'lived',
+                           {'symbols': ep},
                            'gateway',
-                           tipo='episodio')
-        self._giorno = []
-        self.store.dimentica(
-            'episodio',
-            **({'recenti': recenti}
-               if recenti is not None else {}))
-        att = self.store.attive('episodio')
-        att.sort(key=lambda r: r['nato'])
-        return [r['parametri']['simboli']
-                for r in att]
+                           kind='episode')
+        self._day = []
+        self.store.forget(
+            'episode',
+            **({'recent': recent}
+               if recent is not None else {}))
+        act = self.store.active('episode')
+        act.sort(key=lambda r: r['born'])
+        return [r['params']['symbols'] for r in act]

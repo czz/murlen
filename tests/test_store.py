@@ -5,134 +5,165 @@ import pytest
 from murlen.store import Store
 
 
-def _regola(st, da=9, a=1):
-    return st.add('trasformazione', 'alternanza',
-                  {'da': da, 'a': a, 'n': 1}, 'test',
-                  ident={'da': da, 'a': a})
+def _rule(st, source=9, target=1):
+    return st.add('transformation', 'alternation',
+                  {'from': source, 'to': target, 'n': 1}, 'test',
+                  identity={'from': source, 'to': target})
 
 
-def test_ciclo_di_vita(tmp_path):
+def test_lifecycle(tmp_path):
     st = Store(str(tmp_path / 'm.jsonl'))
-    r = _regola(st)
-    assert r['stato'] == 'candidata'
-    st.conferma(r)
-    assert st.ultima(r['id'])['stato'] == 'candidata'
-    st.conferma(r)
-    assert st.ultima(r['id'])['stato'] == 'consolidata'
-    st.contraddice(r, 'controesempio')
-    u = st.ultima(r['id'])
-    assert u['stato'] == 'declassata' and u['n_contra'] == 1
+    r = _rule(st)
+    assert r['state'] == 'candidate'
+    st.confirm(r)
+    assert st.latest(r['id'])['state'] == 'candidate'
+    st.confirm(r)
+    assert st.latest(r['id'])['state'] == 'consolidated'
+    st.contradict(r, 'counterexample')
+    u = st.latest(r['id'])
+    assert u['state'] == 'demoted' and u['n_contradictions'] == 1
 
 
-def test_riosservare_conferma(tmp_path):
+def test_reobserving_confirms(tmp_path):
     st = Store(str(tmp_path / 'm.jsonl'))
-    _regola(st)
-    _regola(st)
-    r = _regola(st)
-    assert r['n_confirm'] == 2 and r['stato'] == 'consolidata'
+    _rule(st)
+    _rule(st)
+    r = _rule(st)
+    assert r['n_confirmations'] == 2 and r['state'] == 'consolidated'
 
 
-def test_ricarico_identico(tmp_path):
+def test_identical_reload(tmp_path):
     p = str(tmp_path / 'm.jsonl')
     st = Store(p)
-    r = _regola(st)
-    st.conferma(r)
-    _regola(st, 4, 5)
+    r = _rule(st)
+    st.confirm(r)
+    _rule(st, 4, 5)
     st2 = Store(p)
     assert st2.records == st.records
     assert st2.audit() == st.audit()
 
 
-def test_coda_troncata(tmp_path):
+def test_truncated_tail(tmp_path):
     p = tmp_path / 'm.jsonl'
     st = Store(str(p))
-    _regola(st)
+    _rule(st)
     with open(p, 'a') as f:
-        f.write('{"id": "rott')
+        f.write('{"id": "brok')
     st2 = Store(str(p))
     assert len(st2.records) == 1
-    righe = p.read_text().splitlines()
-    assert len(righe) == 1 and json.loads(righe[0])
+    rows = p.read_text().splitlines()
+    assert len(rows) == 1 and json.loads(rows[0])
 
 
-def test_revidi_e_attive(tmp_path):
+def test_revise_and_active(tmp_path):
     st = Store(str(tmp_path / 'm.jsonl'))
-    r = _regola(st)
-    r2 = st.revidi(r, 'motivo', {'da': 9, 'a': 2})
-    assert r2['versione'] == 2 and r2['stato'] == 'candidata'
-    att = st.attive('trasformazione')
-    assert len(att) == 1 and att[0]['versione'] == 2
+    r = _rule(st)
+    r2 = st.revise(r, 'reason', {'from': 9, 'to': 2})
+    assert r2['version'] == 2 and r2['state'] == 'candidate'
+    act = st.active('transformation')
+    assert len(act) == 1 and act[0]['version'] == 2
 
 
-def test_dimentica(tmp_path):
+def test_forget(tmp_path):
     st = Store(str(tmp_path / 'm.jsonl'))
     for i in range(6):
-        _regola(st, i, i + 1)
-    assert st.dimentica('trasformazione', recenti=2) == 4
-    assert len(st.attive('trasformazione')) == 2
+        _rule(st, i, i + 1)
+    assert st.forget('transformation', recent=2) == 4
+    assert len(st.active('transformation')) == 2
 
 
-def _osserva(st, volte):
-    for _ in range(volte):
-        rec = st.add('f', 'scambio', {'a': 1}, 'test')
+def _observe(st, times):
+    for _ in range(times):
+        rec = st.add('f', 'swap', {'a': 1}, 'test')
     return rec
 
 
-def test_consolida_predefinito_tre_osservazioni(tmp_path):
+def test_consolidation_default_three_observations(tmp_path):
     st = Store(str(tmp_path / 'm.jsonl'))
-    assert _osserva(st, 2)['stato'] == 'candidata'
-    assert _osserva(st, 1)['stato'] == 'consolidata'
+    assert _observe(st, 2)['state'] == 'candidate'
+    assert _observe(st, 1)['state'] == 'consolidated'
 
 
-def test_m_consolida_impostabile(tmp_path):
-    st = Store(str(tmp_path / 'm.jsonl'), m_consolida=4)
-    assert _osserva(st, 4)['stato'] == 'candidata'
-    assert _osserva(st, 1)['stato'] == 'consolidata'
+def test_consolidation_threshold_configurable(tmp_path):
+    st = Store(str(tmp_path / 'm.jsonl'), consolidation_threshold=4)
+    assert _observe(st, 4)['state'] == 'candidate'
+    assert _observe(st, 1)['state'] == 'consolidated'
 
 
-def test_simili_solo_stato_corrente(tmp_path):
-    """simili guarda lo stato corrente: una regola
-    declassata non torna piu' attraverso le sue
-    vecchie versioni."""
+def test_similar_only_current_state(tmp_path):
+    """similar looks at current state: a demoted rule no longer
+    returns through its old versions."""
     st = Store(str(tmp_path / 'm.jsonl'))
-    r = _regola(st)
-    st.conferma(r)
-    st.contraddice(r, 'controesempio')
-    assert st.simili({'da': 9, 'a': 1},
-                     'trasformazione') == []
+    r = _rule(st)
+    st.confirm(r)
+    st.contradict(r, 'counterexample')
+    assert st.similar({'from': 9, 'to': 1},
+                      'transformation') == []
 
 
-def test_simili_niente_duplicati(tmp_path):
-    """Piu' versioni della stessa regola non
-    occupano piu' slot del top-k: una regola,
-    una voce."""
+def test_similar_no_duplicates(tmp_path):
+    """Multiple versions of the same rule do not occupy multiple
+    top-k slots: one rule, one entry."""
     st = Store(str(tmp_path / 'm.jsonl'))
-    r = _regola(st)
-    st.conferma(r)
-    out = st.simili({'da': 9, 'a': 1},
-                    'trasformazione')
+    r = _rule(st)
+    st.confirm(r)
+    out = st.similar({'from': 9, 'to': 1},
+                     'transformation')
     assert len(out) == 1
 
 
-def test_record_assente_errore_chiaro(tmp_path):
-    """conferma/contraddice/revidi su un record mai
-    visto in questo store: KeyError, non TypeError
-    su None."""
+def test_missing_record_clear_error(tmp_path):
+    """confirm/contradict/revise on a record never seen in this
+    store: KeyError, not TypeError on None."""
     st = Store(str(tmp_path / 'm.jsonl'))
-    altro = Store(str(tmp_path / 'altro.jsonl'))
-    r = _regola(altro)
-    for op in (lambda: st.conferma(r),
-               lambda: st.contraddice(r, 'x'),
-               lambda: st.revidi(r, 'x', {})):
+    other = Store(str(tmp_path / 'other.jsonl'))
+    r = _rule(other)
+    for op in (lambda: st.confirm(r),
+               lambda: st.contradict(r, 'x'),
+               lambda: st.revise(r, 'x', {})):
         with pytest.raises(KeyError):
             op()
 
 
-def test_m_consolida_impostabile_conferma(tmp_path):
-    st = Store(str(tmp_path / 'm.jsonl'), m_consolida=3)
-    rec = st.add('f', 'scambio', {'a': 1}, 'test')
-    st.conferma(rec)
-    st.conferma(rec)
-    assert st.ultima(rec['id'])['stato'] == 'candidata'
-    st.conferma(rec)
-    assert st.ultima(rec['id'])['stato'] == 'consolidata'
+def test_consolidation_threshold_configurable_confirm(tmp_path):
+    st = Store(str(tmp_path / 'm.jsonl'), consolidation_threshold=3)
+    rec = st.add('f', 'swap', {'a': 1}, 'test')
+    st.confirm(rec)
+    st.confirm(rec)
+    assert st.latest(rec['id'])['state'] == 'candidate'
+    st.confirm(rec)
+    assert st.latest(rec['id'])['state'] == 'consolidated'
+
+
+def test_legacy_italian_schema_is_migrated(tmp_path):
+    p = tmp_path / 'legacy.jsonl'
+    legacy = {
+        'id': json.dumps(['episodio', 'vissuto', {'simboli': [3, 5]}],
+                         sort_keys=True),
+        'tipo': 'episodio',
+        'famiglia': 'episodio',
+        'forma': 'vissuto',
+        'parametri': {'simboli': [3, 5]},
+        'stato': 'candidata',
+        'nato': 0,
+        'n_confirm': 0,
+        'n_contra': 0,
+        'versione': 1,
+        'provenienza': 'gateway'}
+    p.write_text(json.dumps(legacy) + '\n')
+    st = Store(str(p))
+    rec = st.records[0]
+    assert rec['kind'] == 'episode'
+    assert rec['family'] == 'episode'
+    assert rec['form'] == 'lived'
+    assert rec['params'] == {'symbols': [3, 5]}
+    assert rec['state'] == 'candidate'
+    assert rec['n_confirmations'] == 0
+    assert rec['n_contradictions'] == 0
+    # re-observing the same episode confirms the legacy record
+    # instead of creating a duplicate under a new id
+    out = st.add('episode', 'lived', {'symbols': [3, 5]},
+                 'gateway', kind='episode')
+    assert out['id'] == legacy['id']
+    assert out['n_confirmations'] == 1
+    assert len(st.active('episode')) == 1

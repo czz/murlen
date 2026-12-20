@@ -3,5 +3,5 @@
 __pycache__/
 *.py[cod]
 *.pt
-tests/dati/*
-!tests/dati/riferimento_ponte.json
+tests/data/*
+!tests/data/reference_bridge.json

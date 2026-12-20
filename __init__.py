@@ -1,11 +1,9 @@
 """MURLEN — Multi-Universe Learning/Reasoning Network.
 
-Impara a prevedere sequenze di simboli (id interi):
-l'errore di predizione e' il segnale di
-apprendimento, nessuna etichetta.
+It learns to predict sequences of symbols (integer ids):
+prediction error is the learning signal, with no labels.
 
-Moduli: model (MultiUniverse: encoder condiviso +
-K universi), ponte (simboli -> token, training
-di predizione), store (memoria persistente delle
-regole).
+Modules: model (MultiUniverse: shared encoder + K universes),
+bridge (symbols -> tokens, prediction training), store
+(persistent rule memory).
 """

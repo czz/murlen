@@ -1,51 +1,124 @@
-"""store — memoria persistente su disco.
-Schema mem_schema_v1.1 (contratto congelato):
-JSONL append-only, mai sovrascrittura;
-n_confirm/n_contra; ambiguita' preservata
-(regole concorrenti tenute); ricarico
-identico. Regole = candidati verificati
-PRIMA dell'uso — MAI precedenza implicita.
+"""store — persistent memory on disk.
 
-Stati: candidata -> consolidata (>=m
-conferme dopo la prima osservazione;
-m = m_consolida) -> declassata
-(controesempio registrato). Le regole mai
-confermate e non recenti vengono
-dimenticate. Ogni stato resta consultabile.
+Schema mem_schema_v2: append-only JSONL, never overwritten;
+n_confirmations/n_contradictions; ambiguity preserved
+(competing rules retained); identical reload. Rules are
+candidates verified BEFORE use — NEVER implicit precedence.
+
+States: candidate -> consolidated (>= m confirmations after
+the first observation; m = consolidation_threshold) ->
+demoted (counterexample recorded). Rules never confirmed
+and no longer recent are forgotten. Every state remains
+inspectable.
+
+Files written by the Italian mem_schema_v1.x are read and
+normalized in memory; new rows are written in the English
+schema. Legacy ids are preserved so existing records keep
+their identity across the migration.
 """
 import bisect
 import json
 import os
 
-M_CONSOLIDA = 2  # conferme dopo la prima
-                 # osservazione per consolidare
+CONSOLIDATION_THRESHOLD = 2  # confirmations after the first
+                             # observation needed to consolidate
+
+_KEY_MIGRATION = {
+    'tipo': 'kind',
+    'famiglia': 'family',
+    'forma': 'form',
+    'parametri': 'params',
+    'stato': 'state',
+    'nato': 'born',
+    'n_confirm': 'n_confirmations',
+    'n_contra': 'n_contradictions',
+    'versione': 'version',
+    'provenienza': 'source',
+    'motivo': 'reason',
+    'ultima_prova_contra': 'last_counterevidence'}
+
+_VALUE_MIGRATION = {
+    'regola': 'rule',
+    'episodio': 'episode',
+    'vissuto': 'lived',
+    'candidata': 'candidate',
+    'consolidata': 'consolidated',
+    'declassata': 'demoted',
+    'dimenticata': 'forgotten'}
+
+_PARAM_KEY_MIGRATION = {'simboli': 'symbols'}
+_REVERSE_VALUE_MIGRATION = {
+    'rule': 'regola',
+    'episode': 'episodio',
+    'lived': 'vissuto'}
+_REVERSE_PARAM_KEY_MIGRATION = {'symbols': 'simboli'}
+
+
+def _migrate_params(params):
+    if not isinstance(params, dict):
+        return params
+    return {_PARAM_KEY_MIGRATION.get(k, k): v
+            for k, v in params.items()}
+
+
+def _migrate_record(rec):
+    """Normalize a legacy Italian record to schema v2."""
+    out = dict(rec)
+    for old, new in _KEY_MIGRATION.items():
+        if old in out:
+            if new not in out:
+                out[new] = out[old]
+            del out[old]
+    for field in ('kind', 'family', 'form', 'state'):
+        if field in out:
+            out[field] = _VALUE_MIGRATION.get(
+                out[field], out[field])
+    if 'params' in out:
+        out['params'] = _migrate_params(out['params'])
+    return out
+
+
+def _legacy_params(params):
+    if not isinstance(params, dict):
+        return params
+    return {_REVERSE_PARAM_KEY_MIGRATION.get(k, k): v
+            for k, v in params.items()}
 
 
 def _rid(rec):
-    """ID stabile: famiglia+forma+parametri."""
+    """Stable id: family+form+params."""
     return json.dumps(
-        [rec['famiglia'], rec['forma'],
-         rec.get('parametri', [])],
+        [rec['family'], rec['form'],
+         rec.get('params', [])],
+        sort_keys=True)
+
+
+def _legacy_rid(family, form, params):
+    """Id used by schema v1 for the project-owned record kinds."""
+    return json.dumps(
+        [_REVERSE_VALUE_MIGRATION.get(family, family),
+         _REVERSE_VALUE_MIGRATION.get(form, form),
+         _legacy_params(params)],
         sort_keys=True)
 
 
 def _fv(k, v):
-    """Chiave d'indice per un campo dei
-    parametri (stesso serializzato di _rid)."""
+    """Index key for a params field (same serialization as _rid)."""
     return (k, json.dumps(v, sort_keys=True))
 
 
 class Store:
-    def __init__(self, path, m_consolida=M_CONSOLIDA):
+    def __init__(self, path,
+                 consolidation_threshold=CONSOLIDATION_THRESHOLD):
         self.path = path
-        self.m_consolida = m_consolida
+        self.consolidation_threshold = consolidation_threshold
         self.records = []
         self._by_id = {}
-        self._inv = {}    # (campo, valore) -> {id}
-        self._by_n = {}   # famiglia -> [(n_confirm, id)]
+        self._inv = {}    # (field, value) -> {id}
+        self._by_n = {}   # family -> [(n_confirmations, id)]
         self._f = None
         if os.path.exists(path):
-            rotto = None
+            broken = None
             with open(path) as f:
                 while True:
                     pos = f.tell()
@@ -56,18 +129,17 @@ class Store:
                     if not ln:
                         continue
                     try:
-                        rec = json.loads(ln)
+                        rec = _migrate_record(json.loads(ln))
                     except ValueError:
-                        # coda troncata da un
-                        # kill a meta' append:
-                        # il record incompleto
-                        # non e' mai esistito
-                        rotto = pos
+                        # a tail truncated by a kill during
+                        # append: the incomplete record never
+                        # existed
+                        broken = pos
                         break
                     self._index(rec)
-            if rotto is not None:
+            if broken is not None:
                 with open(path, 'r+') as f:
-                    f.truncate(rotto)
+                    f.truncate(broken)
 
     def _index(self, rec):
         self.records.append(rec)
@@ -76,29 +148,27 @@ class Store:
             return
         old = self._by_id.get(rid)
         if old is not None:
-            self._togli(old)
+            self._remove(old)
         self._by_id[rid] = rec
-        self._metti(rec)
+        self._add_indexes(rec)
 
-    def _metti(self, rec):
-        """Indici del richiamo: campi dei
-        parametri e posizione per n_confirm."""
+    def _add_indexes(self, rec):
+        """Recall indexes: params fields and n_confirmations order."""
         rid = rec['id']
-        p = rec.get('parametri')
+        p = rec.get('params')
         if isinstance(p, dict):
             for k, v in p.items():
                 self._inv.setdefault(
                     _fv(k, v), set()).add(rid)
         lst = self._by_n.setdefault(
-            rec.get('famiglia'), [])
+            rec.get('family'), [])
         bisect.insort(lst, (
-            rec.get('n_confirm', 0), rid))
+            rec.get('n_confirmations', 0), rid))
 
-    def _togli(self, rec):
-        """Toglie la versione precedente dagli
-        indici prima di sostituirla."""
+    def _remove(self, rec):
+        """Remove the previous version from indexes before replacement."""
         rid = rec['id']
-        p = rec.get('parametri')
+        p = rec.get('params')
         if isinstance(p, dict):
             for k, v in p.items():
                 s = self._inv.get(_fv(k, v))
@@ -106,13 +176,11 @@ class Store:
                     s.discard(rid)
                     if not s:
                         del self._inv[_fv(k, v)]
-        lst = self._by_n.get(
-            rec.get('famiglia'))
+        lst = self._by_n.get(rec.get('family'))
         if lst:
             pos = bisect.bisect_left(lst, (
-                rec.get('n_confirm', 0), rid))
-            if pos < len(lst) and lst[pos][
-                    1] == rid:
+                rec.get('n_confirmations', 0), rid))
+            if pos < len(lst) and lst[pos][1] == rid:
                 lst.pop(pos)
 
     def _emit(self, rec):
@@ -130,184 +198,156 @@ class Store:
     def __del__(self):
         self.close()
 
-    def add(self, famiglia, forma,
-            parametri, provenienza,
-            tipo='regola', ident=None):
-        rid = _rid({'famiglia': famiglia,
-                    'forma': forma,
-                    'parametri': ident
-                    if ident is not None
-                    else parametri})
+    def add(self, family, form, params, source,
+            kind='rule', identity=None):
+        identity_params = identity if identity is not None else params
+        rid = _rid({'family': family,
+                    'form': form,
+                    'params': identity_params})
         st = self._by_id.get(rid)
+        if st is None:
+            # Records created before the English migration keep
+            # their legacy id. Recognize it so a re-observation
+            # confirms the same memory instead of duplicating it.
+            legacy = _legacy_rid(family, form, identity_params)
+            st = self._by_id.get(legacy)
         if st is not None:
-            # la stessa forma ri-osservata nel
-            # mondo = episodio verificato:
-            # l'evidenza si aggiorna, il
-            # conteggio cresce, lo stato evolve
-            n = st['n_confirm'] + 1
-            stato = st['stato']
-            if stato == 'candidata' and \
-                    n >= self.m_consolida:
-                stato = 'consolidata'
+            # the same form observed again in the world is a
+            # verified episode: evidence updates, the count grows,
+            # and the state evolves
+            n = st['n_confirmations'] + 1
+            state = st['state']
+            if state == 'candidate' and \
+                    n >= self.consolidation_threshold:
+                state = 'consolidated'
             self._emit({**st,
-                        'parametri': parametri,
-                        'n_confirm': n,
-                        'stato': stato})
-            return self.ultima(rid)
+                        'params': params,
+                        'n_confirmations': n,
+                        'state': state})
+            return self.latest(st['id'])
         rec = {
             'id': rid,
-            'tipo': tipo,
-            'famiglia': famiglia,
-            'forma': forma,
-            'parametri': parametri,
-            'stato': 'candidata',
-            'nato': len(self.records),
-            'n_confirm': 0,
-            'n_contra': 0,
-            'versione': 1,
-            'provenienza': provenienza}
+            'kind': kind,
+            'family': family,
+            'form': form,
+            'params': params,
+            'state': 'candidate',
+            'born': len(self.records),
+            'n_confirmations': 0,
+            'n_contradictions': 0,
+            'version': 1,
+            'source': source}
         self._emit(rec)
         return rec
 
-    def ultima(self, rid):
-        """Ultimo stato di una regola
-        (indice O(1))."""
+    def latest(self, rid):
+        """Latest state of a rule (O(1) index)."""
         return self._by_id.get(rid)
 
-    def _stato(self, rec):
-        """Stato corrente del record. KeyError se
-        il record non e' in questo store — non un
-        TypeError su None."""
-        st = self.ultima(rec['id'])
+    def _current_state(self, rec):
+        """Current state of the record. KeyError if the record is
+        not in this store — not a TypeError on None."""
+        st = self.latest(rec['id'])
         if st is None:
             raise KeyError(rec['id'])
         return st
 
-    def simili(self, parametri, famiglia,
-               k=3):
-        """Richiamo per similarita': i record
-        con piu' campi uguali a quelli dati.
-        Ogni regola conta con il suo stato
-        corrente: le versioni vecchie restano
-        storia, non candidati (una declassata
-        non torna, niente duplicati)."""
-        def punti(r):
-            p = r['parametri']
-            # attenzione: i match contano, il
-            # rinforzo hebbiano premia le
-            # memorie gia' richiamate
-            return sum(1 for kk, vv in
-                       parametri.items()
+    def similar(self, params, family, k=3):
+        """Recall by similarity: records with the most fields equal
+        to those given. Every rule counts only in its current state:
+        old versions remain history, not candidates (a demoted rule
+        does not return, no duplicates)."""
+        def score(r):
+            p = r['params']
+            # matches count; Hebbian reinforcement rewards memories
+            # already recalled
+            return sum(1 for kk, vv in params.items()
                        if p.get(kk) == vv) + \
-                r.get('n_confirm', 0) * 0.25
-        # candidati dall'indice invertito:
-        # chi condivide almeno un campo, piu'
-        # i top-k per n_confirm nella famiglia
-        # (possono vincere anche a 0 match)
+                r.get('n_confirmations', 0) * 0.25
+        # candidates from the inverted index: those sharing at least
+        # one field, plus the top-k by n_confirmations in the family
+        # (they can win even with 0 matches)
         ids = set()
-        for kk, vv in parametri.items():
-            ids |= self._inv.get(_fv(kk, vv),
-                                 set())
-        for n, rid in self._by_n.get(
-                famiglia, [])[-k:]:
+        for kk, vv in params.items():
+            ids |= self._inv.get(_fv(kk, vv), set())
+        for n, rid in self._by_n.get(family, [])[-k:]:
             ids.add(rid)
         cand = [r for rid in ids
-                if (r := self._by_id.get(rid))
-                is not None
-                and r.get('famiglia') ==
-                famiglia
-                and r['stato'] not in
-                ('declassata', 'dimenticata')]
-        return sorted(cand, key=punti,
-                      reverse=True)[:k]
+                if (r := self._by_id.get(rid)) is not None
+                and r.get('family') == family
+                and r['state'] not in ('demoted', 'forgotten')]
+        return sorted(cand, key=score, reverse=True)[:k]
 
-    def conferma(self, rec):
-        """Episodio verificato: +1; a
-        m_consolida conferme -> consolidata."""
-        st = self._stato(rec)
-        stato = st['stato']
-        n = st['n_confirm'] + 1
-        if stato == 'candidata' and \
-                n >= self.m_consolida:
-            stato = 'consolidata'
+    def confirm(self, rec):
+        """Verified episode: +1; at consolidation_threshold
+        confirmations -> consolidated."""
+        st = self._current_state(rec)
+        state = st['state']
+        n = st['n_confirmations'] + 1
+        if state == 'candidate' and \
+                n >= self.consolidation_threshold:
+            state = 'consolidated'
         self._emit({**st,
-                    'n_confirm': n,
-                    'stato': stato})
+                    'n_confirmations': n,
+                    'state': state})
 
-    def contraddice(self, rec, prova):
-        """Controesempio: regola fuori dal
-        fast-path; prova registrata."""
-        st = self._stato(rec)
+    def contradict(self, rec, evidence):
+        """Counterexample: rule outside the fast path; evidence recorded."""
+        st = self._current_state(rec)
         self._emit({**st,
-                    'n_contra':
-                        st['n_contra'] + 1,
-                    'stato': 'declassata',
-                    'ultima_prova_contra':
-                        prova})
+                    'n_contradictions':
+                        st['n_contradictions'] + 1,
+                    'state': 'demoted',
+                    'last_counterevidence': evidence})
 
-    def revidi(self, rec, motivo,
-               nuovi_parametri):
-        """Nuova versione: vecchia
-        consultabile, mai persa."""
-        st = self._stato(rec)
+    def revise(self, rec, reason, new_params):
+        """New version: old one inspectable, never lost."""
+        st = self._current_state(rec)
         self._emit({**st,
-                    'parametri':
-                        nuovi_parametri,
-                    'versione':
-                        st['versione'] + 1,
-                    'stato': 'candidata',
-                    'n_confirm': 0,
-                    'motivo': motivo})
-        return self.ultima(rec['id'])
+                    'params': new_params,
+                    'version': st['version'] + 1,
+                    'state': 'candidate',
+                    'n_confirmations': 0,
+                    'reason': reason})
+        return self.latest(rec['id'])
 
-    def attive(self, famiglia=None):
-        """Regole non declassate, stato
-        corrente. Senza famiglia solo i
-        record tipo='regola'; con famiglia
-        tutti i tipi — serve a dimentica
-        per l'oblio anche degli episodi."""
+    def active(self, family=None):
+        """Non-demoted rules, current state. Without a family only
+        kind='rule' records; with a family all kinds — forget needs
+        it to let episodes decay too."""
         out = []
         for r in self._by_id.values():
-            if famiglia is None:
-                if r.get('tipo') != 'regola':
+            if family is None:
+                if r.get('kind') != 'rule':
                     continue
-            elif r.get('famiglia') != famiglia:
+            elif r.get('family') != family:
                 continue
-            if r['stato'] not in (
-                    'declassata', 'dimenticata'):
+            if r['state'] not in ('demoted', 'forgotten'):
                 out.append(r)
         return out
 
-    def dimentica(self, famiglia,
-                  recenti=500):
-        """Oblio: gli episodi mai rinforzati
-        e non recenti decadono."""
-        cand = self.attive(famiglia)
-        if len(cand) <= recenti:
+    def forget(self, family, recent=500):
+        """Forgetting: episodes never reinforced and no longer recent decay."""
+        cand = self.active(family)
+        if len(cand) <= recent:
             return 0
         d = 0
-        for r in cand[:len(cand) - recenti]:
-            if r['n_confirm'] == 0:
-                self._emit({**r,
-                            'stato': 'dimenticata'})
+        for r in cand[:len(cand) - recent]:
+            if r['n_confirmations'] == 0:
+                self._emit({**r, 'state': 'forgotten'})
                 d += 1
         return d
 
-    def consolidate(self):
-        return [r for r in self.attive()
-                if r['stato'] ==
-                'consolidata']
+    def consolidated(self):
+        return [r for r in self.active()
+                if r['state'] == 'consolidated']
 
     def audit(self):
         return {
             'n_records': len(self.records),
-            'attive': len(self.attive()),
-            'consolidate':
-                len(self.consolidate()),
-            'declassate':
-                sum(1 for r in
-                    self._by_id.values()
-                    if r.get('tipo') ==
-                    'regola' and
-                    r['stato'] ==
-                    'declassata')}
+            'active': len(self.active()),
+            'consolidated': len(self.consolidated()),
+            'demoted': sum(
+                1 for r in self._by_id.values()
+                if r.get('kind') == 'rule'
+                and r['state'] == 'demoted')}
