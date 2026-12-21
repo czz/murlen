@@ -223,6 +223,63 @@ def test_curriculum_training_runs_and_preserves_steps():
     assert all(math.isfinite(x) for x in hist)
 
 
+def test_rebind_ids_structure_and_fixed_points():
+    """The renaming is a bijection of the real symbols with 0/1
+    fixed: equality patterns invariant, range preserved, and
+    every row an independent permutation."""
+    from murlen.bridge import _rebind_ids
+    gen = torch.Generator().manual_seed(0)
+    ib = torch.tensor([[2, 3, 2, 5, 3, 1, 1],
+                       [2, 3, 2, 5, 3, 1, 1],
+                       [4, 4, 6, 6, 7, 1, 1]])
+    out = _rebind_ids(ib, 8, gen)
+    assert out.shape == ib.shape
+    # fixed points: PAD rows and padding positions untouched
+    assert (out[:, 5:] == 1).all()
+    # structure: equality patterns invariant within every row
+    for b in range(3):
+        for i in range(5):
+            for j in range(5):
+                assert (ib[b, i] == ib[b, j]) == \
+                       (out[b, i] == out[b, j])
+    # independence: the same sequence in different rows is
+    # renamed differently (measure-zero accident excluded by
+    # the fixed generator); injectivity on the used symbols is
+    # already proven by the invariance above
+    assert not torch.equal(out[0], out[1])
+    # range: real symbols stay inside the alphabet, never on
+    # the reserved ids
+    assert (out[:, :5] >= 2).all() and (out[:, :5] < 8).all()
+
+
+def test_rebind_prevents_memorisation():
+    """Random unpredictable sequences: without rebind the weights
+    memorise them (loss collapses); with rebind the content
+    cannot be memorised and the loss stays high — the only
+    stable circuit is relational, and random noise has none.
+    Self-verifying: the separation itself is the measurement."""
+    rnd = torch.Generator().manual_seed(1)
+    seqs = [torch.randint(2, 40, (30,),
+            generator=rnd).tolist() for _ in range(8)]
+    vocab, n = vocab_from_sequences(seqs)
+
+    def run(**kw):
+        torch.manual_seed(0)
+        core = model(n, K=1)
+        hist, _ = learn_prediction(core, seqs, vocab,
+                                   warmup=0, **kw)
+        return hist
+
+    plain = run(steps=300)
+    rebound = run(steps=300, rebind=True)
+    # measured calibration on this data: plain memorises down
+    # to 0.35, rebind holds at 3.65 (the unigram entropy floor
+    # — frequency is invariant under renaming, content is not)
+    assert plain[-1] < 1.0          # memorisation happened
+    assert rebound[-1] > 2.5        # impossible with rebind
+    assert rebound[-1] - plain[-1] > 1.5
+
+
 def test_vigilance_ignores_explosions(monkeypatch):
     """Steps with non-finite loss (non-finite grad -> skipped step)
     do not count toward patience: grow() does not fire on an

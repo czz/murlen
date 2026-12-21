@@ -17,7 +17,13 @@ If B << A on the first occurrences -> cumulated exposure
 via replay is enough; if both flat -> the constraint is the
 per-episode density and replay must be rethought.
 
-python murlen/tests/probe_replay.py [cuda|cpu] [b] [verbatim|interrogate|rebind]
+python murlen/tests/probe_replay.py [cuda|cpu] [b] [verbatim|interrogate|rebind|rebind-train]
+
+`rebind-train` keeps the material verbatim and renames the
+alphabet inside the training loop instead — fresh bijections
+at every step, the same across the windows of a row (state
+carries over): content cannot be memorised even within one
+night, the pressure the static-material modes cannot give.
 """
 import os
 import sys
@@ -73,7 +79,7 @@ def wake(core, gw, head, seqs, vocab, dev, mem0=None):
 
 
 def sleep(core, gw, head, seqs, replay, vocab, dev,
-          steps, batch=8):
+          steps, batch=8, rebind=False):
     """The minimal night: first the episodes of the day,
     then the replay from the Store; the steps are divided
     by number of sequences — no chosen weight."""
@@ -84,13 +90,14 @@ def sleep(core, gw, head, seqs, replay, vocab, dev,
     if p_g:
         h, head = train(
             core, windows(seqs, vocab, dev), vocab,
-            dev, steps=p_g, batch=batch, head=head)
+            dev, steps=p_g, batch=batch, head=head,
+            rebind=rebind)
         hist += h
     if n_r and steps - p_g:
         h, head = train(
             core, windows(replay, vocab, dev), vocab,
             dev, steps=steps - p_g, batch=batch,
-            head=head)
+            head=head, rebind=rebind)
         hist += h
     return hist, head
 
@@ -119,15 +126,17 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
     head = PredictionHead(
         max(vocab.values()) + 1,
         core.enc.tok.embedding_dim).to(dev)
+    gw_mode = 'verbatim' if mode == 'rebind-train' else mode
+    rb = mode == 'rebind-train'
     mem = None
     for g in range(DAYS):
         day = make_data(EP_DAY, 10 + g, 32)
         mem = wake(core, gw, head, day,
                    vocab, dev, mem0=mem)
-        replay = gw.sleep(replay=mode)
+        replay = gw.sleep(replay=gw_mode)
         hist, head = sleep(
             core, gw, head, day, replay, vocab,
-            dev, steps=DAY_STEPS)
+            dev, steps=DAY_STEPS, rebind=rb)
         print('day %d: archive=%d episodes, '
               'replay=%d, loss %.3f -> %.3f' % (
                   g, len(st.active('episode')),

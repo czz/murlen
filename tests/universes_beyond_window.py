@@ -27,7 +27,7 @@ from murlen.bridge import (vocab_from_sequences, tensorize,  # noqa: E402
                            PredictionHead, PAD_ID,
                            AdaptiveBatch, _vram,
                            _reset_peak, _peak, _empty_cache,
-                           MAX_WAIT)
+                           _rebind_tables, MAX_WAIT)
 
 CTX, STEPS, K, BATCH = 1024, 200, 3, 1
 FIRST = 64          # first symbols of the window: the edge
@@ -127,25 +127,35 @@ def symbol_surprise(lo, Y):
     return torch.cat([s, ce], 1)
 
 
-def step(core, head, opt, W, sel, dev, stat=None):
+def step(core, head, opt, W, sel, dev, stat=None,
+         tables=None):
     """With ANOMALY the forward runs inside detect_anomaly:
     the traceback of the nan node names the creation site."""
     if ANOMALY:
         with torch.autograd.detect_anomaly():
-            return _step(core, head, opt, W, sel, dev, stat)
-    return _step(core, head, opt, W, sel, dev, stat)
+            return _step(core, head, opt, W, sel, dev, stat,
+                         tables)
+    return _step(core, head, opt, W, sel, dev, stat, tables)
 
 
-def _step(core, head, opt, W, sel, dev, stat=None):
+def _step(core, head, opt, W, sel, dev, stat=None,
+          tables=None):
     """One step on the 2 windows in sequence: z exits the first
     and enters the second, the gradient crosses the edge.
     With it the scratchpad (episodic trace). stat counts the
     steps skipped for non-finite gradient and, at the first
     one, names the responsible parameters — a stall of
-    updates must be visible, not discovered later."""
+    updates must be visible, not discovered later.
+    `tables`: per-row renaming bijections — the SAME tables at
+    every window, because z and the scratchpad carry over: a
+    trace written in one window must still mean something in
+    the next. Redrawn per step, never inside it."""
     z, mem, loss = None, None, 0.
     for wi_, (ids, pad) in enumerate(W):
         X, Y = ids[sel, :-1], ids[sel, 1:]
+        if tables is not None:
+            X = torch.gather(tables, 1, X)
+            Y = torch.gather(tables, 1, Y)
         z, h = core(X, pad[sel, :-1], causal=True,
                     z0=z.detach() if z is not None and
                     (getattr(core, '_zdetach', False) or
@@ -242,11 +252,16 @@ def _step(core, head, opt, W, sel, dev, stat=None):
 
 
 def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
-          seed=0, head=None, lam_open=0):
+          seed=0, head=None, lam_open=0, rebind=False):
     """lam_open>0: in the first N steps the scratchpad gate
     cannot close below 1 — the channel has a trial period
     before being judged (at high N the immature retrieval
-    pushed lam below 1: absorbing state)."""
+    pushed lam below 1: absorbing state).
+    `rebind`: every step renames the alphabet by fresh random
+    bijections (one per row, the same across the windows of
+    the row — state carries over), so the content cannot be
+    memorised in the weights even within a single night and
+    the only stable circuit is the relational one."""
     core.to(dev)
     if head is None:
         head = PredictionHead(
@@ -278,9 +293,14 @@ def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
                     B, generator=gen).tolist()
             sel = torch.tensor(order[:nb])
             base = _reset_peak(dev)
+            tables = None
+            if rebind:
+                nv = max(vocab.values()) + 1
+                tables = _rebind_tables(
+                    len(sel), nv, gen).to(dev)
             try:
                 hist.append(step(core, head, opt, W, sel,
-                                 dev, stat))
+                                 dev, stat, tables))
                 order = order[nb:]
                 break
             except RuntimeError as e:

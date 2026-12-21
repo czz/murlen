@@ -284,6 +284,34 @@ def _curriculum_plan(seqs, steps, phases):
             if n]
 
 
+def _rebind_tables(B, nv, gen):
+    """B independent random renamings of the alphabet: ids 0-1
+    (reserved/PAD) are fixed points, every real symbol is
+    remapped by a bijection of [2, nv). The structure of a
+    sequence is preserved exactly — equality patterns are
+    invariant under renaming — but the content cannot be
+    memorised in the weights: the same fact wears different
+    symbols at every step. What remains learnable is the
+    relational circuit — the only answer the memory channel
+    can give. `gen` makes it reproducible. Returned on CPU:
+    the caller moves them where needed — and reuses the SAME
+    tables across windows when state carries over."""
+    tables = torch.arange(nv).unsqueeze(0).repeat(B, 1)
+    for b in range(B):
+        if nv > 2:
+            tables[b, 2:] = torch.randperm(
+                nv - 2, generator=gen) + 2
+    return tables
+
+
+def _rebind_ids(ib, nv, gen):
+    """Fresh random renaming of the alphabet, redrawn per row
+    at every call — see `_rebind_tables`."""
+    return torch.gather(
+        _rebind_tables(ib.size(0), nv, gen).to(ib.device),
+        1, ib)
+
+
 def learn_prediction(core, seqs, vocab,
                      steps=50, ctx=None,
                      device='cpu', lr=3e-4,
@@ -291,7 +319,8 @@ def learn_prediction(core, seqs, vocab,
                      warmup=None, head=None,
                      vigilance=None, patience=20,
                      max_universes=8, diversity=0.,
-                     stall=False, curriculum=None):
+                     stall=False, curriculum=None,
+                     rebind=False):
     """Self-supervision on sequences: at every position, predict
     the token that comes next. -> loss history.
     `ctx`: symbols per sequence (None = model context).
@@ -333,6 +362,21 @@ def learn_prediction(core, seqs, vocab,
     the last phase is always the whole corpus. Head, optimizer
     and loss history continue across phases — one training, not
     many. See `_curriculum_plan`.
+    `rebind`: anti-memorisation pressure. Measured in the
+    wake/sleep cycle (probe_replay): static replay material is
+    always memorised by the weights within a night, however
+    transformed — position-keyed (verbatim), content-keyed
+    (suffixes), even renamed once per night — and once the
+    weights answer, the retrieval channel receives no gradient.
+    With `rebind` every sequence is renamed by a fresh random
+    bijection of the alphabet at EVERY sampling (`_rebind_ids`):
+    structure is preserved exactly, content can never be
+    memorised — not even within one step — and the only stable
+    circuit left to learn is the relational one. The renaming
+    changes nothing at eval, where symbols mean what they mean:
+    it is pressure on how the answer is found, not on what is
+    true. Use it on material whose content must be retrieved,
+    not absorbed.
     Gradient clipping is not a chosen number: the ceiling comes
     from the distribution of observed norms (quartile fence,
     `GRAD_NORM_HISTORY` history) — it adapts by itself to the scale
@@ -416,6 +460,8 @@ def learn_prediction(core, seqs, vocab,
                     (corpus[i] for i in sel), vocab,
                     min(ctx, max(len(corpus[i])
                                  for i in sel)))
+                if rebind:
+                    ib = _rebind_ids(ib, nv, gen)
                 base = _reset_peak(device)
                 try:
                     hist.append(_step(core, head, opt,
