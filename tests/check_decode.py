@@ -229,7 +229,7 @@ if __name__ == '__main__':
     torch.manual_seed(seed)
     core = MM.MultiUniverse(
         n, K=K, pair=True, symbol='sim' in sys.argv,
-        mem_cap=cap)
+        mem_cap=cap, branch_gain='bg' in sys.argv)
     if 'curr' in sys.argv:
         # curriculum on the prefix: the phase with n_ep=k
         # is identical to the task at N=k (ordered marks) —
