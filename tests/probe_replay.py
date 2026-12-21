@@ -24,6 +24,10 @@ alphabet inside the training loop instead — fresh bijections
 at every step, the same across the windows of a row (state
 carries over): content cannot be memorised even within one
 night, the pressure the static-material modes cannot give.
+`combined` adds the bootstrapped channel that already broke
+the N=32 wall in check_decode (pair-indexed writing, symbol
+value format, lam starting open): pressure that forces
+retrieval meeting a channel that can actually form.
 """
 import os
 import sys
@@ -126,8 +130,9 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
     head = PredictionHead(
         max(vocab.values()) + 1,
         core.enc.tok.embedding_dim).to(dev)
-    gw_mode = 'verbatim' if mode == 'rebind-train' else mode
-    rb = mode == 'rebind-train'
+    gw_mode = 'verbatim' if mode in (
+        'rebind-train', 'combined') else mode
+    rb = mode in ('rebind-train', 'combined')
     mem = None
     for g in range(DAYS):
         day = make_data(EP_DAY, 10 + g, 32)
@@ -153,11 +158,18 @@ if __name__ == '__main__':
     vocab, n = vocab_from_sequences(
         t0 + make_data(64, 2, 32) + allsyms)
 
+    mode = sys.argv[3] if len(sys.argv) > 3 else 'verbatim'
+
     def maker():
         torch.manual_seed(0)
+        # combined: the bootstrapped channel that already broke
+        # the N=32 wall in check_decode (pair-indexed writing,
+        # symbol value format — lam starts at 1.0) meeting the
+        # rebind pressure that makes weights insufficient
+        if mode == 'combined':
+            return MM.MultiUniverse(n, K=K, pair=True,
+                                    symbol=True)
         return MM.MultiUniverse(n, K=K)
-
-    mode = sys.argv[3] if len(sys.argv) > 3 else 'verbatim'
     if len(sys.argv) < 3 or sys.argv[2] != 'b':
         print('=== A) control: 2000 fresh steps ===',
               flush=True)
