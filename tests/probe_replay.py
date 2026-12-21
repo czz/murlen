@@ -46,10 +46,21 @@ from murlen.gateway import Gateway  # noqa: E402
 from universes_beyond_window import (  # noqa: E402
     K, train, symbol_surprise)
 from probe_address_pressure import (  # noqa: E402
-    make_data, reader, JUN, NVAL, WIN)
+    make_data, reader, JUN, NVAL, WIN, MAX_FACTS)
 
 DAYS, DAY_STEPS, EP_DAY = 8, 250, 8
 TOT_STEPS = DAYS * DAY_STEPS
+
+
+def scaled_blocks(nfacts):
+    """Beyond the default ranges the symbols would collide:
+    disjoint blocks, same rule as check_decode."""
+    if nfacts <= MAX_FACTS:
+        return None
+    MARK = 1000
+    QRY = MARK + nfacts + 10
+    ANS = QRY + nfacts + 10
+    return (MARK, QRY, ANS, ANS + NVAL + 10)
 
 
 def windows(seqs, vocab, dev):
@@ -106,17 +117,20 @@ def sleep(core, gw, head, seqs, replay, vocab, dev,
     return hist, head
 
 
+NF, BLOCKS, CAP = 32, None, None
+
+
 def arm(core_maker, vocab, dev):
     """A) control: one pass of 2000 fresh steps."""
     core = core_maker()
-    test = make_data(64, 2, 32)
-    trn = make_data(TOT_STEPS * 8, 1, 32)
+    test = make_data(64, 2, NF, BLOCKS)
+    trn = make_data(TOT_STEPS * 8, 1, NF, BLOCKS)
     hist, head = train(
         core, windows(trn, vocab, dev), vocab, dev,
         steps=TOT_STEPS, batch=8)
     print('A train: %.3f -> %.3f' % (
         hist[0], sum(hist[-10:]) / 10), flush=True)
-    reader(core, head, test, vocab, dev)
+    reader(core, head, test, vocab, dev, BLOCKS, nq=NF)
 
 
 def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
@@ -126,7 +140,7 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
     core = core_maker().to(dev).eval()
     st = Store(str(tmp / 'episodes.jsonl'))
     gw = Gateway(st)
-    test = make_data(64, 2, 32)
+    test = make_data(64, 2, NF, BLOCKS)
     head = PredictionHead(
         max(vocab.values()) + 1,
         core.enc.tok.embedding_dim).to(dev)
@@ -135,7 +149,7 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
     rb = mode in ('rebind-train', 'combined', 'combined-bg')
     mem = None
     for g in range(DAYS):
-        day = make_data(EP_DAY, 10 + g, 32)
+        day = make_data(EP_DAY, 10 + g, NF, BLOCKS)
         mem = wake(core, gw, head, day,
                    vocab, dev, mem0=mem)
         replay = gw.sleep(replay=gw_mode)
@@ -147,16 +161,23 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
                   g, len(st.active('episode')),
                   len(replay), hist[0],
                   sum(hist[-10:]) / 10), flush=True)
-    reader(core, head, test, vocab, dev)
+    reader(core, head, test, vocab, dev, BLOCKS, nq=NF)
 
 
 if __name__ == '__main__':
     dev = sys.argv[1] if len(sys.argv) > 1 else 'cuda'
     tmp = tempfile.TemporaryDirectory()
-    t0 = make_data(8, 9, 32)
-    allsyms = [list(range(0, JUN + NVAL + 2))]
+    NF = next((int(a[1:]) for a in sys.argv
+               if a[:1] == 'n' and a[1:].isdigit()), 32)
+    CAP = next((int(a[3:]) for a in sys.argv
+                if a.startswith('cap')), None)
+    BLOCKS = scaled_blocks(NF)
+    jun_end = (BLOCKS[3] if BLOCKS else JUN) + NVAL + 2
+    t0 = make_data(8, 9, NF, BLOCKS)
+    allsyms = [list(range(0, jun_end))]
     vocab, n = vocab_from_sequences(
-        t0 + make_data(64, 2, 32) + allsyms)
+        t0 + make_data(64, 2, NF, BLOCKS) + allsyms)
+    print('N=%d facts, cap=%s' % (NF, CAP), flush=True)
 
     mode = sys.argv[3] if len(sys.argv) > 3 else 'verbatim'
 
@@ -171,10 +192,11 @@ if __name__ == '__main__':
         # day ~4-5 (measured in the explosion.pt dissection)
         if mode == 'combined':
             return MM.MultiUniverse(n, K=K, pair=True,
-                                    symbol=True)
+                                    symbol=True, mem_cap=CAP)
         if mode == 'combined-bg':
             return MM.MultiUniverse(n, K=K, pair=True,
-                                    symbol=True, branch_gain=True)
+                                    symbol=True, mem_cap=CAP,
+                                    branch_gain=True)
         return MM.MultiUniverse(n, K=K)
     if len(sys.argv) < 3 or sys.argv[2] != 'b':
         print('=== A) control: 2000 fresh steps ===',
