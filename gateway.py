@@ -32,6 +32,7 @@ never existed, same rule as the archive.
 """
 import json
 import os
+import random
 
 import torch
 
@@ -104,7 +105,7 @@ class Gateway:
             self._day.extend(captured)
         return n0
 
-    def sleep(self, recent=None, replay='verbatim'):
+    def sleep(self, recent=None, replay='verbatim', seed=None):
         """Deliver episodes to the archive (observing the same
         episode again in the world = true confirmation, decided
         by the Store through symbol identity), decay never-
@@ -120,11 +121,24 @@ class Gateway:
         - 'interrogate': every episode re-proposed from each of
           its entry points — all its suffixes of length > 1,
           longest first. The fact is the same but the position
-          no longer identifies the content: what predicts the
-          continuation is the content itself, which is exactly
-          the question the memory channel answers. Nothing is
-          added and nothing invented — the material is the
-          episode, interrogated."""
+          no longer identifies the content. Measured at organ
+          scale (probe_replay): NOT the cure — content-keyed
+          memorisation in the weights is even more robust than
+          position-keyed, because the same content always has
+          the same continuation. Removing position as a key is
+          not enough while content remains one;
+        - 'rebind': every episode under a fresh random renaming
+          of the alphabet (the alphabet is the union of the
+          symbols in the active episodes — data, not a chosen
+          range). The relational structure is preserved exactly,
+          the content becomes unmemorisable: the same structural
+          fact wears different symbols in every episode, so the
+          weights cannot capture it and the only path that
+          answers is the trace in context — the pressure the
+          channel needs. The archive keeps the true episodes:
+          the renaming shapes the training material only.
+        `seed` fixes the renaming for reproducibility (None =
+        different every night)."""
         for ep in self._day:
             self.store.add('episode', 'lived',
                            {'symbols': ep},
@@ -150,5 +164,15 @@ class Gateway:
             out = []
             for ep in eps:
                 out.extend(ep[i:] for i in range(len(ep) - 1))
+            return out
+        if replay == 'rebind':
+            alpha = sorted({x for ep in eps for x in ep})
+            rng = random.Random(seed)
+            out = []
+            for ep in eps:
+                perm = alpha[:]
+                rng.shuffle(perm)
+                renaming = dict(zip(alpha, perm))
+                out.append([renaming[x] for x in ep])
             return out
         raise ValueError('unknown replay mode: %r' % (replay,))

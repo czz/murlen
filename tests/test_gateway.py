@@ -219,6 +219,34 @@ def test_sleep_verbatim_is_the_default(tmp_path):
     assert en.sleep(replay='verbatim') == [seq]
 
 
+def test_sleep_rebind_preserves_structure_not_content(tmp_path):
+    """Rebinding: the renaming is a bijection over the alphabet
+    of the active episodes — equality structure preserved
+    exactly, content scrambled, alphabet shared. The archive
+    keeps the true episodes; the seed makes it reproducible."""
+    en = Gateway(Store(str(tmp_path / 's.jsonl')))
+    ep = [3, 5, 3, 7, 5, 3, 8, 2]
+    _wake(en, ep, spike=(2,))
+    out = en.sleep(replay='rebind', seed=0)
+    assert len(out) == 1 and len(out[0]) == len(ep)
+    r = out[0]
+    # structure: equalities and inequalities are invariant
+    for i in range(len(ep)):
+        for j in range(len(ep)):
+            assert (ep[i] == ep[j]) == (r[i] == r[j])
+    # content: not the episode as lived (measure-zero accident
+    # excluded by the fixed seed)
+    assert r != ep
+    # the alphabet is the union of the episode's symbols
+    assert set(r) <= set(ep)
+    # reproducibility
+    en2 = Gateway(Store(str(tmp_path / 's.jsonl')))
+    assert en2.sleep(replay='rebind', seed=0) == out
+    # the archive keeps the TRUE episode, unscrambled
+    assert en.store.active('episode')[0][
+        'params']['symbols'] == ep
+
+
 def test_sleep_unknown_replay_mode_rejected(tmp_path):
     import pytest
     en = Gateway(Store(str(tmp_path / 's.jsonl')))

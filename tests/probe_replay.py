@@ -17,7 +17,7 @@ If B << A on the first occurrences -> cumulated exposure
 via replay is enough; if both flat -> the constraint is the
 per-episode density and replay must be rethought.
 
-python murlen/tests/probe_replay.py [cuda|cpu] [b] [verbatim|interrogate]
+python murlen/tests/probe_replay.py [cuda|cpu] [b] [verbatim|interrogate|rebind]
 """
 import os
 import sys
