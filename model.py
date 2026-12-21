@@ -40,14 +40,28 @@ class _ZGradBound(torch.autograd.Function):
 
 
 class Block(nn.Module):
-    """Pre-LN attn + FFN. If kv!=None -> cross-attn over kv."""
+    """Pre-LN attn + FFN. If kv!=None -> cross-attn over kv.
+    With branch_gain the output of each branch is scaled by a
+    learned scalar born at zero — the branches open only if
+    useful, like every silent organ here. Without it the
+    residual stream is a free gauge direction: everything
+    downstream reads through layer_norm, so nothing penalises
+    its magnitude and training drift grows it geometrically
+    across the blocks (measured 5.5 -> 5.9e7 in 8 blocks) —
+    hidden in forward by the final layer_norm, degenerate in
+    backward where the ill-conditioned stack amplifies the
+    gradient past fp32."""
 
-    def __init__(self, d=D, nhead=NHEAD):
+    def __init__(self, d=D, nhead=NHEAD, branch_gain=False):
         super().__init__()
         self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
         self.attn = nn.MultiheadAttention(d, nhead, batch_first=True)
         self.ff = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(),
                                 nn.Linear(4 * d, d))
+        self.ga = nn.Parameter(torch.zeros(1)) \
+            if branch_gain else None
+        self.gf = nn.Parameter(torch.zeros(1)) \
+            if branch_gain else None
         self._cmask = {}
 
     def forward(self, x, kv=None, kv_pad=None, causal=False):
@@ -63,17 +77,20 @@ class Block(nn.Module):
                 self._cmask[(n, x.device)] = mask
         a = self.attn(self.ln1(x), kv, kv, key_padding_mask=kv_pad,
                       attn_mask=mask, need_weights=False)[0]
+        if self.ga is not None:
+            x = x + self.ga * a
+            return x + self.gf * self.ff(self.ln2(x))
         x = x + a
         return x + self.ff(self.ln2(x))
 
 
 class Encoder(nn.Module):
     def __init__(self, vocab, d=D, ctx=CTX, layers=ENC_LAYERS,
-                 nhead=NHEAD):
+                 nhead=NHEAD, branch_gain=False):
         super().__init__()
         self.tok = nn.Embedding(vocab, d)
         self.pos = nn.Embedding(ctx, d)
-        self.blocks = nn.ModuleList(Block(d, nhead)
+        self.blocks = nn.ModuleList(Block(d, nhead, branch_gain)
                                     for _ in range(layers))
         self.ln = nn.LayerNorm(d)
 
@@ -303,7 +320,8 @@ class MultiUniverse(nn.Module):
                  comm=None, enc_layers=ENC_LAYERS, d=D, m=M,
                  block_size=None, nhead=NHEAD, ctx=CTX, jitter=JITTER,
                  mem=None, mem_gate=False, pair=False,
-                 anchor=False, symbol=False, mem_cap=None):
+                 anchor=False, symbol=False, mem_cap=None,
+                 branch_gain=False):
         super().__init__()
         if d % nhead:
             raise ValueError('d=%d is not divisible by nhead=%d'
@@ -327,7 +345,7 @@ class MultiUniverse(nn.Module):
         self.mem_on = mem
         self.nhead, self.jitter = nhead, jitter
         self.enc = Encoder(vocab, d=d, ctx=ctx, layers=enc_layers,
-                           nhead=nhead)
+                           nhead=nhead, branch_gain=branch_gain)
         self.init = UniverseInit(K, init, d=d, m=m, nhead=nhead)
         self.upd = UpdK(K, d, nhead, jitter)
         self.comm = Comm(d, nhead) if comm else None

@@ -17,7 +17,7 @@ If B << A on the first occurrences -> cumulated exposure
 via replay is enough; if both flat -> the constraint is the
 per-episode density and replay must be rethought.
 
-python murlen/tests/probe_replay.py [cuda|cpu] [b] [verbatim|interrogate|rebind|rebind-train]
+python murlen/tests/probe_replay.py [cuda|cpu] [b] [verbatim|interrogate|rebind|rebind-train|combined|combined-bg]
 
 `rebind-train` keeps the material verbatim and renames the
 alphabet inside the training loop instead — fresh bijections
@@ -131,8 +131,8 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
         max(vocab.values()) + 1,
         core.enc.tok.embedding_dim).to(dev)
     gw_mode = 'verbatim' if mode in (
-        'rebind-train', 'combined') else mode
-    rb = mode in ('rebind-train', 'combined')
+        'rebind-train', 'combined', 'combined-bg') else mode
+    rb = mode in ('rebind-train', 'combined', 'combined-bg')
     mem = None
     for g in range(DAYS):
         day = make_data(EP_DAY, 10 + g, 32)
@@ -165,10 +165,16 @@ if __name__ == '__main__':
         # combined: the bootstrapped channel that already broke
         # the N=32 wall in check_decode (pair-indexed writing,
         # symbol value format — lam starts at 1.0) meeting the
-        # rebind pressure that makes weights insufficient
+        # rebind pressure that makes weights insufficient.
+        # combined-bg: same, with branch gains against the
+        # residual-stream explosion that froze combined at
+        # day ~4-5 (measured in the explosion.pt dissection)
         if mode == 'combined':
             return MM.MultiUniverse(n, K=K, pair=True,
                                     symbol=True)
+        if mode == 'combined-bg':
+            return MM.MultiUniverse(n, K=K, pair=True,
+                                    symbol=True, branch_gain=True)
         return MM.MultiUniverse(n, K=K)
     if len(sys.argv) < 3 or sys.argv[2] != 'b':
         print('=== A) control: 2000 fresh steps ===',
