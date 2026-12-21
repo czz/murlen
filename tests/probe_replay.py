@@ -182,6 +182,9 @@ if __name__ == '__main__':
                if a[:1] == 'n' and a[1:].isdigit()), 32)
     CAP = next((int(a[3:]) for a in sys.argv
                 if a.startswith('cap')), None)
+    DAYS = next((int(a[4:]) for a in sys.argv
+                 if a.startswith('days')), DAYS)
+    TOT_STEPS = DAYS * DAY_STEPS
     BLOCKS = scaled_blocks(NF)
     jun_end = (BLOCKS[3] if BLOCKS else JUN) + NVAL + 2
     t0 = make_data(8, 9, NF, BLOCKS)
