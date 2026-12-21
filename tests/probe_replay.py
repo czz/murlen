@@ -17,7 +17,7 @@ If B << A on the first occurrences -> cumulated exposure
 via replay is enough; if both flat -> the constraint is the
 per-episode density and replay must be rethought.
 
-python murlen/tests/probe_replay.py [cuda|cpu] [b]
+python murlen/tests/probe_replay.py [cuda|cpu] [b] [verbatim|interrogate]
 """
 import os
 import sys
@@ -108,8 +108,10 @@ def arm(core_maker, vocab, dev):
     reader(core, head, test, vocab, dev)
 
 
-def arm_cycle(core_maker, vocab, dev, tmp):
-    """B) days of wake + nights with replay."""
+def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
+    """B) days of wake + nights with replay. `mode` picks the
+    shape of the replay material (gateway.sleep): verbatim
+    episodes or re-interrogated suffixes."""
     core = core_maker().to(dev).eval()
     st = Store(str(tmp / 'episodes.jsonl'))
     gw = Gateway(st)
@@ -122,7 +124,7 @@ def arm_cycle(core_maker, vocab, dev, tmp):
         day = make_data(EP_DAY, 10 + g, 32)
         mem = wake(core, gw, head, day,
                    vocab, dev, mem0=mem)
-        replay = gw.sleep()
+        replay = gw.sleep(replay=mode)
         hist, head = sleep(
             core, gw, head, day, replay, vocab,
             dev, steps=DAY_STEPS)
@@ -146,10 +148,11 @@ if __name__ == '__main__':
         torch.manual_seed(0)
         return MM.MultiUniverse(n, K=K)
 
+    mode = sys.argv[3] if len(sys.argv) > 3 else 'verbatim'
     if len(sys.argv) < 3 or sys.argv[2] != 'b':
         print('=== A) control: 2000 fresh steps ===',
               flush=True)
         arm(maker, vocab, dev)
-    print('=== B) cycle: %d days x %d steps ===' % (
-        DAYS, DAY_STEPS), flush=True)
-    arm_cycle(maker, vocab, dev, Path(tmp.name))
+    print('=== B) cycle: %d days x %d steps, replay=%s ===' % (
+        DAYS, DAY_STEPS, mode), flush=True)
+    arm_cycle(maker, vocab, dev, Path(tmp.name), mode=mode)

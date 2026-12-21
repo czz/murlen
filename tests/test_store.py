@@ -125,6 +125,33 @@ def test_missing_record_clear_error(tmp_path):
             op()
 
 
+def test_reobservation_reactivates_demoted(tmp_path):
+    """A demoted rule observed again in the world is evidence
+    for the rule, not noise: it returns candidate and must
+    re-earn consolidation — it does not stay dead."""
+    st = Store(str(tmp_path / 'm.jsonl'))
+    r = _rule(st)
+    st.contradict(r, 'counterexample')
+    assert st.latest(r['id'])['state'] == 'demoted'
+    _rule(st)
+    u = st.latest(r['id'])
+    assert u['state'] == 'candidate'
+    assert u['n_confirmations'] == 0
+    # and the counterevidence is not erased from history
+    assert u['n_contradictions'] == 1
+
+
+def test_reobservation_reactivates_forgotten(tmp_path):
+    st = Store(str(tmp_path / 'm.jsonl'))
+    for i in range(6):
+        _rule(st, i, i + 1)
+    st.forget('transformation', recent=2)
+    assert len(st.active('transformation')) == 2
+    _rule(st, 0, 1)
+    act = st.active('transformation')
+    assert len(act) == 3
+
+
 def test_consolidation_threshold_configurable_confirm(tmp_path):
     st = Store(str(tmp_path / 'm.jsonl'), consolidation_threshold=3)
     rec = st.add('f', 'swap', {'a': 1}, 'test')

@@ -232,3 +232,63 @@ def test_checkpoint_with_z_and_mem(tmp_path):
     sd = load_safe(model(10), p)
     assert torch.equal(sd['z'], z)
     assert torch.equal(sd['mem'][0], mem[0])
+
+
+def _train_steps(core, head, opt, seqs, vocab, steps):
+    """Minimal manual loop: what a user does when training
+    outside learn_prediction — the scenario of a manual grow()."""
+    import torch.nn.functional as F
+    ib, pb = tensorize(seqs, vocab, ctx=32)
+    X, Y = ib[:, :-1], ib[:, 1:]
+    padi = pb[:, :-1]
+    last = None
+    for _ in range(steps):
+        z, h = core(X, padi, causal=True)
+        logits = head(h)
+        loss = F.cross_entropy(
+            logits.reshape(-1, logits.size(-1)),
+            Y.reshape(-1), ignore_index=PAD_ID)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        last = loss.item()
+    return last
+
+
+def test_extend_optimizer_after_manual_growth():
+    """grow() outside the training loop: the newborn universe's
+    parameters are unknown to the existing optimizer. Without
+    help they stay frozen — training in vain. extend_optimizer
+    adds them: they must actually train."""
+    from murlen.bridge import PredictionHead, extend_optimizer
+    seqs = repetitive_sequences()
+    vocab, n = vocab_from_sequences(seqs)
+    core = model(n, K=1, comm=False, block_size=4)
+    head = PredictionHead(n, core.enc.tok.embedding_dim)
+    opt = torch.optim.AdamW(
+        list(core.parameters()) + list(head.parameters()),
+        lr=3e-3)
+    _train_steps(core, head, opt, seqs, vocab, 3)
+    core.grow()
+    added = extend_optimizer(opt, core, head)
+    assert added > 0
+    # full coverage: every parameter of the grown model is now
+    # known to the optimizer
+    covered = {id(p) for g in opt.param_groups
+               for p in g['params']}
+    assert all(id(p) in covered for p in core.parameters())
+    # the newborn block must actually train, not merely exist
+    blk = core.upd.blocks[-1]
+    before = [p.detach().clone() for p in blk.parameters()]
+    _train_steps(core, head, opt, seqs, vocab, 5)
+    after = list(blk.parameters())
+    assert any(not torch.equal(b, a)
+               for b, a in zip(before, after))
+
+
+def test_extend_optimizer_without_growth_is_noop():
+    from murlen.bridge import PredictionHead, extend_optimizer
+    core = model(10)
+    opt = torch.optim.AdamW(core.parameters(), lr=1e-3)
+    assert extend_optimizer(opt, core) == 0
+    assert len(opt.param_groups) == 1

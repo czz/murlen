@@ -249,13 +249,49 @@ def _step(core, head, opt, ib, pb, device, diversity=0.,
     return loss.item()
 
 
+def _curriculum_plan(seqs, steps, phases):
+    """Progressive exposure to the corpus vocabulary. Symbols are
+    ranked by first occurrence — the order in which the world
+    itself presents them, nothing chosen by hand (the measured
+    failure of random subsets says the order must mean something:
+    occurrence order is the only order the data carry). Phase p
+    exposes the first ceil(len*p/phases) ranks; a sequence enters
+    the phase only when every one of its symbols is exposed. The
+    last phase always sees the whole corpus. Empty phases are
+    dropped and the step budget is divided among the phases that
+    remain, remainder to the last. -> list of (corpus, nsteps)."""
+    rank = {}
+    for s in seqs:
+        for x in s:
+            if x not in rank:
+                rank[x] = len(rank)
+    # exposure is monotonic, so the corpora are nested; identical
+    # consecutive phases collapse into one. The last phase always
+    # exposes every rank — its corpus is the whole corpus
+    corpora = []
+    for p in range(1, phases + 1):
+        lim = -(-len(rank) * p // phases)
+        corpus = [s for s in seqs if all(
+            rank[x] < lim for x in s)]
+        if corpus and (not corpora
+                       or len(corpus) > len(corpora[-1])):
+            corpora.append(corpus)
+    m = len(corpora)
+    base = steps // m
+    return [(c, n) for i, c in enumerate(corpora)
+            for n in (base + (steps - base * m
+                              if i == m - 1 else 0),)
+            if n]
+
+
 def learn_prediction(core, seqs, vocab,
                      steps=50, ctx=None,
                      device='cpu', lr=3e-4,
                      batch=None, seed=0,
                      warmup=None, head=None,
                      vigilance=None, patience=20,
-                     max_universes=8, diversity=0.):
+                     max_universes=8, diversity=0.,
+                     stall=False, curriculum=None):
     """Self-supervision on sequences: at every position, predict
     the token that comes next. -> loss history.
     `ctx`: symbols per sequence (None = model context).
@@ -274,6 +310,29 @@ def learn_prediction(core, seqs, vocab,
     new universe (same current lr). `max_universes` stops growth.
     Surprise commands birth, like ART vigilance: what cannot be
     explained becomes one more universe.
+    `stall`: growth by slope instead of absolute level (the
+    measured blindness of the absolute threshold: loss falls
+    below the warmup median and stays there, whatever the task).
+    If the loss shows no net descent over the last `patience`
+    steps — the window as a whole has not improved, no margin,
+    no number chosen by hand — learning has stalled and grow()
+    fires. Strict best-tracking would never fire in practice:
+    on a finite corpus the loss keeps descending slowly by
+    memorisation, so what matters is whether the window as a
+    whole still descends. After a birth the window restarts:
+    the newborn gets its own patience. Steps with non-finite
+    loss (transient explosions) do not count as measurements.
+    The two modes can coexist; either one fires.
+    `curriculum`: number of exposure phases (None/1 = off — the
+    whole corpus from the first step). Cold-start on wide
+    vocabularies is a measured failure, and the measured cure is
+    gradual exposure in a meaningful order — random subsets are
+    worse than no curriculum. The order used here is the only one
+    the data carry: symbols are exposed by first occurrence, a
+    sequence enters the phase when all its symbols are exposed,
+    the last phase is always the whole corpus. Head, optimizer
+    and loss history continue across phases — one training, not
+    many. See `_curriculum_plan`.
     Gradient clipping is not a chosen number: the ceiling comes
     from the distribution of observed norms (quartile fence,
     `GRAD_NORM_HISTORY` history) — it adapts by itself to the scale
@@ -320,7 +379,6 @@ def learn_prediction(core, seqs, vocab,
                      default=0))
     ad = AdaptiveBatch(batch, L)
     gen = torch.Generator().manual_seed(seed)
-    order = []
     opt = torch.optim.AdamW(
         list(core.parameters()) +
         list(head.parameters()), lr=lr)
@@ -329,80 +387,116 @@ def learn_prediction(core, seqs, vocab,
     w = max(1, w)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda i: min(1., (i + 1) / w))
-    hist, above = [], 0
+    hist, above, flat = [], 0, 0
+    birth = 0
     # clipping is not a chosen number: the quartile fence over
     # observed gradient norms decides the ceiling, updated at
     # every step
     norms = deque(maxlen=GRAD_NORM_HISTORY)
-    for _ in range(steps):
-        free = _vram(device)
-        nb = ad.choose(free)
-        wait = 0
-        while True:
-            if nb >= B:
-                sel = torch.arange(B)
-            else:
-                if len(order) < nb:
-                    order = torch.randperm(
-                        B, generator=gen).tolist()
-                sel = torch.tensor(order[:nb])
-                order = order[nb:]
-            sel = sel.tolist()
-            ib, pb = tensorize(
-                (seqs[i] for i in sel), vocab,
-                min(ctx, max(len(seqs[i])
-                             for i in sel)))
-            base = _reset_peak(device)
-            try:
-                hist.append(_step(core, head, opt,
-                                  ib, pb, device, diversity,
-                                  norms))
-                break
-            except torch.OutOfMemoryError:
-                pass
-            # memory rejected: free it and repeat the step with
-            # fewer sequences
-            opt.zero_grad()
-            _empty_cache(device)
-            if nb < B:
-                order = sel + order
-            after = _vram(device)
-            if nb == 1:
-                if wait >= MAX_WAIT:
-                    raise MemoryError(
-                        'insufficient VRAM even for '
-                        'one sequence after %d s' % wait)
-                time.sleep(1)
-                wait += 1
-            else:
-                if after is None or free is None \
-                        or after >= free:
-                    ad.rejected()
-                nb = min(ad.choose(after), nb // 2)
-            free = after
-        sched.step()
-        peak = _peak(device, base)
-        if peak is not None:
-            ad.record(nb, ib.size(1), peak)
-        # vigilance: persistent surprise above threshold -> a
-        # universe is born (the optimizer must be recreated).
-        # A non-finite loss is a transient explosion (the step was
-        # skipped), not a measurement: it does not count toward
-        # patience
-        if vigilance is not None and core.K < max_universes:
-            if math.isfinite(hist[-1]):
-                above = above + 1 if hist[-1] > vigilance \
-                    else 0
-            if above >= patience:
-                core.grow()
-                opt = torch.optim.AdamW(
-                    list(core.parameters()) +
-                    list(head.parameters()),
-                    lr=sched.get_last_lr()[0])
-                sched = torch.optim.lr_scheduler.LambdaLR(
-                    opt, lambda i: 1.)
-                above = 0
+    plan = _curriculum_plan(seqs, steps, curriculum) \
+        if curriculum and curriculum > 1 else [(seqs, steps)]
+    for corpus, nsteps in plan:
+        B = len(corpus)
+        order = []
+        for _ in range(nsteps):
+            free = _vram(device)
+            nb = ad.choose(free)
+            wait = 0
+            while True:
+                if nb >= B:
+                    sel = torch.arange(B)
+                else:
+                    if len(order) < nb:
+                        order = torch.randperm(
+                            B, generator=gen).tolist()
+                    sel = torch.tensor(order[:nb])
+                    order = order[nb:]
+                sel = sel.tolist()
+                ib, pb = tensorize(
+                    (corpus[i] for i in sel), vocab,
+                    min(ctx, max(len(corpus[i])
+                                 for i in sel)))
+                base = _reset_peak(device)
+                try:
+                    hist.append(_step(core, head, opt,
+                                      ib, pb, device, diversity,
+                                      norms))
+                    break
+                except torch.OutOfMemoryError:
+                    pass
+                # memory rejected: free it and repeat the step with
+                # fewer sequences
+                opt.zero_grad()
+                _empty_cache(device)
+                if nb < B:
+                    order = sel + order
+                after = _vram(device)
+                if nb == 1:
+                    if wait >= MAX_WAIT:
+                        raise MemoryError(
+                            'insufficient VRAM even for '
+                            'one sequence after %d s' % wait)
+                    time.sleep(1)
+                    wait += 1
+                else:
+                    if after is None or free is None \
+                            or after >= free:
+                        ad.rejected()
+                    nb = min(ad.choose(after), nb // 2)
+                free = after
+            sched.step()
+            peak = _peak(device, base)
+            if peak is not None:
+                ad.record(nb, ib.size(1), peak)
+            # vigilance: persistent surprise above threshold -> a
+            # universe is born (the optimizer must be recreated).
+            # A non-finite loss is a transient explosion (the step
+            # was skipped), not a measurement: it does not count
+            # toward patience
+            if core.K < max_universes and math.isfinite(hist[-1]):
+                if vigilance is not None:
+                    above = above + 1 if hist[-1] > vigilance \
+                        else 0
+                if stall and len(hist) - birth > patience:
+                    back = hist[-patience - 1]
+                    if math.isfinite(back) \
+                            and hist[-1] >= back:
+                        flat = 1
+                    else:
+                        flat = 0
+                if (vigilance is not None and above >= patience) \
+                        or (stall and flat):
+                    core.grow()
+                    opt = torch.optim.AdamW(
+                        list(core.parameters()) +
+                        list(head.parameters()),
+                        lr=sched.get_last_lr()[0])
+                    sched = torch.optim.lr_scheduler.LambdaLR(
+                        opt, lambda i: 1.)
+                    above, flat = 0, 0
+                    birth = len(hist)
     return hist, head
+
+
+def extend_optimizer(opt, *modules):
+    """After a manual grow(): the newborn universe's parameters
+    are unknown to the existing optimizer — without them it
+    trains in vain. Here they are added as a new group with the
+    same hyperparameters as the first group; existing groups
+    keep their state (momentum included). `learn_prediction`
+    recreates the optimizer by itself when vigilance fires —
+    this helper serves training loops outside it.
+    -> number of parameters added (0 = nothing to do)."""
+    have = {id(p) for g in opt.param_groups
+            for p in g['params']}
+    new = [p for m in modules for p in m.parameters()
+           if id(p) not in have]
+    if new:
+        group = {k: v for k, v in opt.param_groups[0].items()
+                 if k != 'params'}
+        group['params'] = new
+        opt.add_param_group(group)
+    return len(new)
 
 
 def _tensors(x):

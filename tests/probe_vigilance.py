@@ -23,7 +23,12 @@ C) post-hoc candidate signal: slope of the loss over a
    If the two regimes separate, a stall vigilance is
    measurable; if not, that road dies too.
 
-   python murlen/tests/probe_vigilance.py [cuda|cpu]"""
+D) stall vigilance (now implemented in learn_prediction):
+   same mind, same task — does growth fire where the
+   absolute threshold stayed blind, and does the final
+   loss actually improve over the blind control?
+
+   python murlen/tests/probe_vigilance.py [cuda|cpu] [steps]"""
 import os
 import statistics
 import sys
@@ -37,7 +42,10 @@ from murlen.bridge import (vocab_from_sequences,  # noqa: E402
                            learn_prediction)
 from compare_init import make_data  # noqa: E402
 
-STEPS, WARM, BLOCK, WIN = 800, 40, 20, 40
+STEPS, WARM, BLOCK, WIN = 800, 40, 50, 40
+# BLOCK must exceed the stall patience: vigilance windows live
+# inside a single learn_prediction call, so a chunk smaller than
+# the patience would never let the mechanism fire
 
 
 def config(K, d=96):
@@ -77,7 +85,7 @@ def slopes(hist, win):
             for i in range(win, len(hist))]
 
 
-def main(dev):
+def main(dev, steps=STEPS):
     seqs = make_data(600, 1)
     vocab, n = vocab_from_sequences(seqs)
 
@@ -90,15 +98,24 @@ def main(dev):
     print('threshold: %.3f (median of last %d of warmup)' % (
         vig, WARM // 2))
     curve_a, _, head = in_chunks(
-        small, seqs, vocab, dev, STEPS, head=head,
+        small, seqs, vocab, dev, steps, head=head,
         vigilance=vig, patience=20, max_universes=6)
     show('vigilant', curve_a)
 
     # --- B) control without vigilance ---
     print('=== B: control, no vigilance ===')
     ctrl = birth(n, dev)
-    curve_b, h, _ = in_chunks(ctrl, seqs, vocab, dev, STEPS)
+    curve_b, h, _ = in_chunks(ctrl, seqs, vocab, dev, steps)
     show('blind', curve_b)
+
+    # --- D) stall vigilance: growth by slope, not level ---
+    print('=== D: stall vigilance (window of patience steps) '
+          '===')
+    st = birth(n, dev)
+    curve_d, _, _ = in_chunks(
+        st, seqs, vocab, dev, steps,
+        stall=True, patience=20, max_universes=6)
+    show('stall', curve_d)
 
     # --- C) does the stall signal exist? slope per regime ---
     print('=== C: stall signal (slope over %d steps) ==='
@@ -132,8 +149,12 @@ def main(dev):
         print('NEVER fired: the absolute threshold does not tell '
               '"I learn slowly" from "I am saturated" — the loss '
               'ends up below the warmup median and stays there')
+    print('stall vigilance: growths=%d, final difference vs '
+          'blind=%.3f (positive = better)' % (
+              curve_d[-1][2] - 1, curve_b[-1][1] - curve_d[-1][1]))
 
 
 if __name__ == '__main__':
     dev = sys.argv[1] if len(sys.argv) > 1 else 'cpu'
-    main(dev)
+    st = int(sys.argv[2]) if len(sys.argv) > 2 else STEPS
+    main(dev, st)

@@ -1,6 +1,8 @@
 """Adaptive batch: at every step the batch fills free VRAM and
 follows other programs (rising and falling). If memory is rejected
 mid-step, the step is repeated with fewer sequences."""
+import math
+
 import torch
 import pytest
 
@@ -114,6 +116,111 @@ def test_vigilance_grows():
     assert c.K == 3                           # fires and stops at the cap
     assert len(c.upd.blocks) == 3
     assert c.gate.shape[0] == 3
+
+
+def test_stall_vigilance_grows_when_learning_stalls(monkeypatch):
+    """A loss that descends and then plateaus flat: the window
+    stops improving, grow() fires by itself. Without stall the
+    same history produces no birth. Controlled losses — on a
+    finite corpus the real loss keeps descending slowly by
+    memorisation, so the plateau must be injected to test the
+    mechanism itself."""
+    seqs = _equal()
+    vocab, n = vocab_from_sequences(seqs)
+
+    def losses():
+        return iter([2.0 - 0.1 * i for i in range(10)]
+                    + [1.0] * 30)
+
+    def run(**kw):
+        torch.manual_seed(0)
+        core = model(n, K=1)
+        ls = losses()
+        monkeypatch.setattr(
+            bridge, '_step', lambda *a: next(ls))
+        learn_prediction(core, seqs, vocab, steps=40,
+                         warmup=0, **kw)
+        return core
+
+    assert run().K == 1                          # never activated
+    c = run(stall=True, patience=8, max_universes=3)
+    assert c.K == 3      # plateau -> birth -> new plateau -> birth
+
+
+def test_stall_vigilance_quiet_on_descending_loss(monkeypatch):
+    """A loss that keeps descending: every window improves,
+    stall vigilance never fires."""
+    seqs = _equal()
+    vocab, n = vocab_from_sequences(seqs)
+    torch.manual_seed(0)
+    core = model(n, K=1)
+    losses = iter([2.0 - 0.01 * i for i in range(30)])
+    monkeypatch.setattr(
+        bridge, '_step', lambda *a: next(losses))
+    learn_prediction(core, seqs, vocab, steps=30,
+                     warmup=0, stall=True, patience=8,
+                     max_universes=3)
+    assert core.K == 1
+
+
+def test_stall_vigilance_quiet_while_improving():
+    """A learnable repetitive pattern: the loss improves
+    essentially at every step in the first phase — 8 consecutive
+    non-improving steps do not happen, no birth."""
+    seqs = repetitive_sequences()
+    vocab, n = vocab_from_sequences(seqs)
+    torch.manual_seed(0)
+    core = model(n, K=1)
+    hist, _ = learn_prediction(core, seqs, vocab, steps=15,
+                               warmup=0, stall=True, patience=8,
+                               max_universes=3)
+    assert core.K == 1
+    # self-verification: the premise must hold — the loss really
+    # was improving, otherwise the test is vacuous
+    assert hist[-1] < hist[0]
+
+
+def test_curriculum_plan_nested_and_complete():
+    """Symbols occur in order 0..9; with 2 phases the first
+    exposes only sequences fully covered by the first half of
+    the ranks, the last is always the whole corpus. Steps are
+    preserved in total; identical exposures collapse."""
+    from murlen.bridge import _curriculum_plan
+    seqs = [[k, k + 1] for k in range(9)]
+    plan = _curriculum_plan(seqs, 30, 2)
+    assert len(plan) == 2
+    first, last = plan
+    assert first[0] == [[0, 1], [1, 2], [2, 3], [3, 4]]
+    assert last[0] == seqs
+    assert first[1] + last[1] == 30     # the budget is preserved
+    # nested: every phase corpus is a prefix-superset chain
+    assert all(s in last[0] for s in first[0])
+    # degenerate: more phases than distinct exposures — the plan
+    # collapses but never loses steps nor the full corpus
+    plan = _curriculum_plan(seqs, 30, 20)
+    assert plan[-1][0] == seqs
+    assert sum(n for _, n in plan) == 30
+    # exposure respected at every phase: no sequence contains a
+    # symbol absent when it first occurs later than the exposed
+    # ranks — by construction here rank(x) == x, so the maximum
+    # symbol per phase corpus grows monotonically
+    plan = _curriculum_plan(seqs, 30, 3)
+    mx = [max(max(s) for s in c) for c, _ in plan]
+    assert mx == sorted(mx) and mx[-1] == 9
+
+
+def test_curriculum_training_runs_and_preserves_steps():
+    """Integration: one training across phases — single head,
+    continuous history, exactly `steps` losses; default path
+    unchanged."""
+    seqs = [[k, k + 1] * 5 for k in range(9)]
+    vocab, n = vocab_from_sequences(seqs)
+    torch.manual_seed(0)
+    core = model(n, K=1)
+    hist, head = learn_prediction(core, seqs, vocab, steps=12,
+                                  warmup=0, curriculum=3)
+    assert len(hist) == 12
+    assert all(math.isfinite(x) for x in hist)
 
 
 def test_vigilance_ignores_explosions(monkeypatch):

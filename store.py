@@ -131,6 +131,16 @@ class Store:
                     else params})
         st = self._by_id.get(rid)
         if st is not None:
+            # a demoted or forgotten rule observed again in the
+            # world is evidence for the rule, not noise: it
+            # returns candidate and must re-earn consolidation —
+            # the counterevidence stays in its history
+            if st['state'] in ('demoted', 'forgotten'):
+                self._emit({**st,
+                            'params': params,
+                            'state': 'candidate',
+                            'n_confirmations': 0})
+                return self.latest(rid)
             # the same form observed again in the world is a
             # verified episode: evidence updates, the count grows,
             # and the state evolves
