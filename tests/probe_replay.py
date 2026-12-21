@@ -148,8 +148,17 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
         'rebind-train', 'combined', 'combined-bg') else mode
     rb = mode in ('rebind-train', 'combined', 'combined-bg')
     mem = None
+    # curriculum: the world itself gets richer — the episodes
+    # of the day use a growing ordered prefix of the facts
+    # (same ramp as check_decode: each day is the exact task
+    # at that size inside the same symbol space)
+    ramp = [max(1, NF // 8), NF // 4, NF // 2, NF] \
+        if 'curr' in sys.argv else None
     for g in range(DAYS):
-        day = make_data(EP_DAY, 10 + g, NF, BLOCKS)
+        n_ep = ramp[min(g * len(ramp) // DAYS,
+                        len(ramp) - 1)] if ramp else None
+        day = make_data(EP_DAY, 10 + g, NF, BLOCKS,
+                        n_ep=n_ep, pref=True)
         mem = wake(core, gw, head, day,
                    vocab, dev, mem0=mem)
         replay = gw.sleep(replay=gw_mode)
@@ -157,10 +166,12 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
             core, gw, head, day, replay, vocab,
             dev, steps=DAY_STEPS, rebind=rb)
         print('day %d: archive=%d episodes, '
-              'replay=%d, loss %.3f -> %.3f' % (
+              'replay=%d, loss %.3f -> %.3f%s' % (
                   g, len(st.active('episode')),
                   len(replay), hist[0],
-                  sum(hist[-10:]) / 10), flush=True)
+                  sum(hist[-10:]) / 10,
+                  ' n_ep=%d' % n_ep if n_ep else ''),
+              flush=True)
     reader(core, head, test, vocab, dev, BLOCKS, nq=NF)
 
 
