@@ -119,12 +119,13 @@ def sleep(core, gw, head, seqs, replay, vocab, dev,
 
 
 NF, BLOCKS, CAP = 32, None, None
+STABLE = 'stable' in sys.argv
 
 
 def arm(core_maker, vocab, dev):
     """A) control: one pass of 2000 fresh steps."""
     core = core_maker()
-    test = make_data(64, 2, NF, BLOCKS)
+    test = make_data(64, 2, NF, BLOCKS, stable=STABLE)
     trn = make_data(TOT_STEPS * 8, 1, NF, BLOCKS)
     hist, head = train(
         core, windows(trn, vocab, dev), vocab, dev,
@@ -141,7 +142,7 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
     core = core_maker().to(dev).eval()
     st = Store(str(tmp / 'episodes.jsonl'))
     gw = Gateway(st)
-    test = make_data(64, 2, NF, BLOCKS)
+    test = make_data(64, 2, NF, BLOCKS, stable=STABLE)
     head = PredictionHead(
         max(vocab.values()) + 1,
         core.enc.tok.embedding_dim).to(dev)
@@ -167,7 +168,7 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
         n_ep = ramp[min(g * len(ramp) // DAYS,
                         len(ramp) - 1)] if ramp else None
         day = make_data(EP_DAY, 10 + g, NF, BLOCKS,
-                        n_ep=n_ep, pref=True)
+                        n_ep=n_ep, pref=True, stable=STABLE)
         mem = wake(core, gw, head, day,
                    vocab, dev, mem0=mem)
         replay = gw.sleep(replay=gw_mode)
@@ -211,10 +212,10 @@ if __name__ == '__main__':
     TOT_STEPS = DAYS * DAY_STEPS
     BLOCKS = scaled_blocks(NF)
     jun_end = (BLOCKS[3] if BLOCKS else JUN) + NVAL + 2
-    t0 = make_data(8, 9, NF, BLOCKS)
+    t0 = make_data(8, 9, NF, BLOCKS, stable=STABLE)
     allsyms = [list(range(0, jun_end))]
     vocab, n = vocab_from_sequences(
-        t0 + make_data(64, 2, NF, BLOCKS) + allsyms)
+        t0 + make_data(64, 2, NF, BLOCKS, stable=STABLE) + allsyms)
     print('N=%d facts, cap=%s' % (NF, CAP), flush=True)
 
     mode = sys.argv[3] if len(sys.argv) > 3 else 'verbatim'

@@ -37,7 +37,7 @@ L = 4 * WIN
 
 
 def make_data(n, seed, nfacts, symbols=None, n_ep=None,
-              pref=False):
+              pref=False, stable=False):
     """Header [MARK+i, ANS+v_i] then the rest of the
     sequence is only pairs [QRY+q, JUN+v_q]
     shuffled — each fact queried ~(L-2N)/(2N)
@@ -57,7 +57,13 @@ def make_data(n, seed, nfacts, symbols=None, n_ep=None,
             ids_f = list(range(n_ep))
         else:
             ids_f = r.sample(range(nfacts), n_ep)
-        vals = {i: r.randrange(NVAL) for i in ids_f}
+        # stable: the world does not change between episodes —
+        # fact i keeps the same value everywhere and always
+        # (seeded per fact, so prefixes are consistent too).
+        # Only in a stable world can weights migrate anything.
+        vals = {i: (random.Random('stable%d' % i).randrange(NVAL)
+                    if stable else r.randrange(NVAL))
+                for i in ids_f}
         s = []
         for i in ids_f:
             s += [mk + i, an + vals[i]]
