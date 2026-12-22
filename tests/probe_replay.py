@@ -30,6 +30,7 @@ value format, lam starting open): pressure that forces
 retrieval meeting a channel that can actually form.
 """
 import os
+import random
 import sys
 import tempfile
 from pathlib import Path
@@ -162,6 +163,14 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
         mem = wake(core, gw, head, day,
                    vocab, dev, mem0=mem)
         replay = gw.sleep(replay=gw_mode)
+        # rcap<N>: replay subsampled to at most N episodes a
+        # night — per-episode exposure stays constant as the
+        # archive grows, separating dilution (fixed budget
+        # over an ever-growing archive) from interference
+        rcap = next((int(a[4:]) for a in sys.argv
+                     if a.startswith('rcap')), None)
+        if rcap and len(replay) > rcap:
+            replay = random.sample(replay, rcap)
         hist, head = sleep(
             core, gw, head, day, replay, vocab,
             dev, steps=DAY_STEPS, rebind=rb)
@@ -176,6 +185,7 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
 
 
 if __name__ == '__main__':
+    random.seed(0)
     dev = sys.argv[1] if len(sys.argv) > 1 else 'cuda'
     tmp = tempfile.TemporaryDirectory()
     NF = next((int(a[1:]) for a in sys.argv
