@@ -119,6 +119,7 @@ def sleep(core, gw, head, seqs, replay, vocab, dev,
 
 
 NF, BLOCKS, CAP = 32, None, None
+NEWF = 16
 STABLE = 'stable' in sys.argv
 
 
@@ -164,11 +165,20 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
     # at that size inside the same symbol space)
     ramp = [max(1, NF // 8), NF // 4, NF // 2, NF] \
         if 'curr' in sys.argv else None
+    # life: the world expands in the last quarter of the days —
+    # NEWF facts never seen before enter the day episodes. The
+    # eval then measures the two memories separately: old facts
+    # (consolidated — emptied should cost little) vs new facts
+    # (episodic only — emptied should destroy the answers)
+    life = 'life' in sys.argv
     for g in range(DAYS):
         n_ep = ramp[min(g * len(ramp) // DAYS,
                         len(ramp) - 1)] if ramp else None
+        ids = list(range(NF + NEWF)) \
+            if life and g >= DAYS - DAYS // 4 else None
         day = make_data(EP_DAY, 10 + g, NF, BLOCKS,
-                        n_ep=n_ep, pref=True, stable=STABLE)
+                        n_ep=n_ep, pref=True, stable=STABLE,
+                        ids=ids)
         mem = wake(core, gw, head, day,
                    vocab, dev, mem0=mem)
         replay = gw.sleep(replay=gw_mode)
@@ -196,7 +206,17 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
                   ' n_ep=%d' % n_ep if n_ep else '',
                   ' rbp=%.2f' % rbp if decay else ''),
               flush=True)
-    reader(core, head, test, vocab, dev, BLOCKS, nq=NF)
+    if life:
+        nq = NF + NEWF
+        for label, ids in (('OLD', list(range(NF))),
+                           ('NEW', list(range(NF, NF + NEWF)))):
+            print('--- eval %s facts ---' % label, flush=True)
+            reader(core, head,
+                   make_data(64, 2, NF, BLOCKS, stable=STABLE,
+                             ids=ids),
+                   vocab, dev, BLOCKS, nq=nq)
+    else:
+        reader(core, head, test, vocab, dev, BLOCKS, nq=NF)
 
 
 if __name__ == '__main__':
@@ -210,7 +230,8 @@ if __name__ == '__main__':
     DAYS = next((int(a[4:]) for a in sys.argv
                  if a.startswith('days')), DAYS)
     TOT_STEPS = DAYS * DAY_STEPS
-    BLOCKS = scaled_blocks(NF)
+    BLOCKS = scaled_blocks(
+        NF + (NEWF if 'life' in sys.argv else 0))
     jun_end = (BLOCKS[3] if BLOCKS else JUN) + NVAL + 2
     t0 = make_data(8, 9, NF, BLOCKS, stable=STABLE)
     allsyms = [list(range(0, jun_end))]

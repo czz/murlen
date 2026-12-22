@@ -37,7 +37,7 @@ L = 4 * WIN
 
 
 def make_data(n, seed, nfacts, symbols=None, n_ep=None,
-              pref=False, stable=False):
+              pref=False, stable=False, ids=None):
     """Header [MARK+i, ANS+v_i] then the rest of the
     sequence is only pairs [QRY+q, JUN+v_q]
     shuffled — each fact queried ~(L-2N)/(2N)
@@ -51,7 +51,9 @@ def make_data(n, seed, nfacts, symbols=None, n_ep=None,
     r = random.Random(seed)
     out = []
     for _ in range(n):
-        if n_ep is None or n_ep >= nfacts:
+        if ids is not None:
+            ids_f = list(ids)
+        elif n_ep is None or n_ep >= nfacts:
             ids_f = list(range(nfacts))
         elif pref:
             ids_f = list(range(n_ep))
