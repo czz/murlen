@@ -94,6 +94,35 @@ def wake(core, gw, head, seqs, vocab, dev, mem0=None):
     return mem
 
 
+@torch.no_grad()
+def probe_loss(core, head, seqs, vocab, dev):
+    """Mean next-symbol CE on fixed probe episodes, state
+    carried across windows — the per-type decomposition of
+    the night loss: if the aggregate rise were interference,
+    the full-density probe must rise BY ITSELF; if it is
+    composition, both probes stay flat."""
+    was_training = core.training
+    core.eval()
+    z, mem = None, None
+    tot, cnt = 0., 0
+    for ids, pad in windows(seqs, vocab, dev):
+        X, Y = ids[:, :-1], ids[:, 1:]
+        z, h = core(X, pad[:, :-1], causal=True,
+                    z0=z, mem0=mem)
+        lo = head(h)
+        mem = core.annotate(h, symbol_surprise(lo, Y),
+                            pad[:, :-1])
+        ce = torch.nn.functional.cross_entropy(
+            lo.reshape(-1, lo.size(-1)), Y.reshape(-1),
+            reduction='none')
+        mask = ~pad[:, 1:].reshape(-1)
+        tot += ce[mask].sum().item()
+        cnt += mask.sum().item()
+    if was_training:
+        core.train()
+    return tot / max(1, cnt)
+
+
 def sleep(core, gw, head, seqs, replay, vocab, dev,
           steps, batch=8, rebind=False):
     """The minimal night: first the episodes of the day,
@@ -171,13 +200,27 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
     # (consolidated — emptied should cost little) vs new facts
     # (episodic only — emptied should destroy the answers)
     life = 'life' in sys.argv
+    # sparse<K>: in the final phase each episode carries a
+    # random subset of K facts instead of all — natural
+    # occurrence frequency: a fact does not appear in every
+    # episode, and migration must pay the density cost
+    sparse = next((int(a[6:]) for a in sys.argv
+                   if a.startswith('sparse')), None)
+    # fixed probe batches for the interference decomposition
+    p_small = make_data(4, 77, NF, BLOCKS,
+                        n_ep=max(1, NF // 8), pref=True,
+                        stable=STABLE)
+    p_full = make_data(4, 78, NF, BLOCKS, stable=STABLE)
     for g in range(DAYS):
         n_ep = ramp[min(g * len(ramp) // DAYS,
                         len(ramp) - 1)] if ramp else None
+        pref = True
+        if sparse and n_ep == NF:
+            n_ep, pref = sparse, False
         ids = list(range(NF + NEWF)) \
             if life and g >= DAYS - DAYS // 4 else None
         day = make_data(EP_DAY, 10 + g, NF, BLOCKS,
-                        n_ep=n_ep, pref=True, stable=STABLE,
+                        n_ep=n_ep, pref=pref, stable=STABLE,
                         ids=ids)
         mem = wake(core, gw, head, day,
                    vocab, dev, mem0=mem)
@@ -198,13 +241,17 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
         hist, head = sleep(
             core, gw, head, day, replay, vocab,
             dev, steps=DAY_STEPS, rebind=rbp)
+        ls = probe_loss(core, head, p_small, vocab, dev)
+        lf = probe_loss(core, head, p_full, vocab, dev)
         print('day %d: archive=%d episodes, '
-              'replay=%d, loss %.3f -> %.3f%s%s' % (
+              'replay=%d, loss %.3f -> %.3f%s%s'
+              ' probe-small=%.3f probe-full=%.3f' % (
                   g, len(st.active('episode')),
                   len(replay), hist[0],
                   sum(hist[-10:]) / 10,
                   ' n_ep=%d' % n_ep if n_ep else '',
-                  ' rbp=%.2f' % rbp if decay else ''),
+                  ' rbp=%.2f' % rbp if decay else '',
+                  ls, lf),
               flush=True)
     if life:
         nq = NF + NEWF
