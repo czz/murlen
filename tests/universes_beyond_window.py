@@ -297,7 +297,9 @@ def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
             if rebind:
                 nv = max(vocab.values()) + 1
                 tables = _rebind_tables(
-                    len(sel), nv, gen).to(dev)
+                    len(sel), nv, gen,
+                    prob=rebind if isinstance(
+                        rebind, float) else 1.).to(dev)
             try:
                 hist.append(step(core, head, opt, W, sel,
                                  dev, stat, tables))

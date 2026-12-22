@@ -284,7 +284,7 @@ def _curriculum_plan(seqs, steps, phases):
             if n]
 
 
-def _rebind_tables(B, nv, gen):
+def _rebind_tables(B, nv, gen, prob=1.0):
     """B independent random renamings of the alphabet: ids 0-1
     (reserved/PAD) are fixed points, every real symbol is
     remapped by a bijection of [2, nv). The structure of a
@@ -293,12 +293,17 @@ def _rebind_tables(B, nv, gen):
     memorised in the weights: the same fact wears different
     symbols at every step. What remains learnable is the
     relational circuit — the only answer the memory channel
-    can give. `gen` makes it reproducible. Returned on CPU:
-    the caller moves them where needed — and reuses the SAME
-    tables across windows when state carries over."""
+    can give. `prob` < 1 leaves a row verbatim (identity
+    renaming) with probability 1-prob: partial pressure —
+    the weights may absorb what passes unrenamed, the door
+    to episodic->semantic migration. `gen` makes it
+    reproducible. Returned on CPU: the caller moves them
+    where needed — and reuses the SAME tables across windows
+    when state carries over."""
     tables = torch.arange(nv).unsqueeze(0).repeat(B, 1)
     for b in range(B):
-        if nv > 2:
+        if nv > 2 and (prob >= 1. or
+                       torch.rand((), generator=gen) < prob):
             tables[b, 2:] = torch.randperm(
                 nv - 2, generator=gen) + 2
     return tables

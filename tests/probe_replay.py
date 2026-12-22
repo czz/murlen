@@ -148,6 +148,14 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
     gw_mode = 'verbatim' if mode in (
         'rebind-train', 'combined', 'combined-bg') else mode
     rb = mode in ('rebind-train', 'combined', 'combined-bg')
+    # rbdecay: pressure full for the first half of the days
+    # (the retrieval circuit forms where weights cannot
+    # help), then decaying linearly to zero — a growing
+    # share of sequences passes verbatim and the weights
+    # may absorb what the channel made predictable. The
+    # emptied ablation is the migration measure: if facts
+    # consolidate semantically it must FALL.
+    decay = 'rbdecay' in sys.argv
     mem = None
     # curriculum: the world itself gets richer — the episodes
     # of the day use a growing ordered prefix of the facts
@@ -171,15 +179,21 @@ def arm_cycle(core_maker, vocab, dev, tmp, mode='verbatim'):
                      if a.startswith('rcap')), None)
         if rcap and len(replay) > rcap:
             replay = random.sample(replay, rcap)
+        rbp = rb
+        if rb and decay:
+            half = DAYS // 2
+            rbp = 1. if g < half else max(
+                0., 1. - (g - half + 1) / (DAYS - half))
         hist, head = sleep(
             core, gw, head, day, replay, vocab,
-            dev, steps=DAY_STEPS, rebind=rb)
+            dev, steps=DAY_STEPS, rebind=rbp)
         print('day %d: archive=%d episodes, '
-              'replay=%d, loss %.3f -> %.3f%s' % (
+              'replay=%d, loss %.3f -> %.3f%s%s' % (
                   g, len(st.active('episode')),
                   len(replay), hist[0],
                   sum(hist[-10:]) / 10,
-                  ' n_ep=%d' % n_ep if n_ep else ''),
+                  ' n_ep=%d' % n_ep if n_ep else '',
+                  ' rbp=%.2f' % rbp if decay else ''),
               flush=True)
     reader(core, head, test, vocab, dev, BLOCKS, nq=NF)
 
