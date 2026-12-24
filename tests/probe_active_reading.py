@@ -37,8 +37,21 @@ cycle — there, knowing what comes next is knowledge of the
 corpus, exactly what consolidation should deliver; measured
 against novel positions, intact and emptied.
 
-python murlen/tests/probe_active_reading.py [cuda|cpu] [passive|uniform|selective] [days<N>]
+The `cont` flag moves the organism to continuous reading:
+pieces in book order from the long novels instead of
+shuffled Wikijunior — one uninterrupted stream, state
+carried throughout, evaluation on the never-read
+continuation with the state at the end of the cycle
+(intact) or without it (emptied). Reuse positions are
+classified by the DISTANCE of the last occurrence of their
+context — near (within scratchpad range) is where the trace
+is the only path before consolidation, far is weights-only
+and acts as control. Measured within-stream density in the
+novels: ~1.5% of positions at G=16 within 8k chars.
+
+python murlen/tests/probe_active_reading.py [cuda|cpu] [passive|uniform|selective|recency] [days<N>] [seed<N>] [cont]
 """
+import glob
 import os
 import random
 import sys
@@ -230,6 +243,76 @@ def reuse_eval(core, head, held, history, vocab, dev, G=16):
     return out
 
 
+def reuse_eval_stream(core, head, train_seqs, eval_seqs,
+                      vocab, dev, mem_final, G=16):
+    """Continuous-reading memory evaluation. The eval pieces
+    are the never-read continuation of the training stream,
+    read in order with the state at the end of the cycle
+    (intact) or with none (emptied). Every position is
+    classified by the distance of the last occurrence of its
+    G-symbol context — near (<=2k, inside scratchpad range)
+    is where the trace is the only path, far (>8k) is
+    weights-only control — and by continuation consistency:
+    at clash positions memory is a trap, at cons positions
+    it is a resource."""
+    stream = []
+    for s in train_seqs + eval_seqs:
+        stream += list(s)
+    ntr = sum(len(s) for s in train_seqs)
+    # one pass over the stream: class of every eval position
+    cls_at = {}
+    last = {}
+    for q in range(G, len(stream)):
+        key = tuple(stream[q - G:q])
+        if q >= ntr and key in last:
+            d = q - last[key]
+            dm = 'near' if d <= 2048 else \
+                ('mid' if d <= 8192 else 'far')
+            cs = 'cons' if stream[q] == stream[last[key]] \
+                else 'clash'
+            cls_at[q] = '%s-%s' % (dm, cs)
+        last[key] = q
+    core.eval()
+    out = {}
+    # eval pieces are read one at a time (B=1): the memory of the
+    # cycle is batched over the day's parallel streams and forward
+    # would silently discard it (len(mem0) != B). Row 0 is the
+    # coherent single-stream chain — across the days it read the
+    # first piece of every day
+    mem0_row = [mem_final[0]] if mem_final else None
+    for name in ('intact', 'emptied'):
+        mem = [mem0_row[0].clone()] if (
+            name == 'intact' and mem0_row) else None
+        agg = {}
+        base = ntr
+        for s in eval_seqs:
+            for wi, (ids, pad) in enumerate(
+                    windows([s], vocab, dev)):
+                X, Y = ids[:, :-1], ids[:, 1:]
+                _, h = core(X, pad[:, :-1], causal=True,
+                            mem0=mem)
+                lo = head(h)
+                su = symbol_surprise(lo, Y)
+                mem = core.annotate(h, su, pad[:, :-1])
+                ce = nn.functional.cross_entropy(
+                    lo.reshape(-1, lo.size(-1)),
+                    Y.reshape(-1),
+                    reduction='none').reshape(Y.shape)
+                for p in range(Y.size(1)):
+                    q = base + wi * WIN + p + 1
+                    if q >= len(stream) or pad[0, p + 1]:
+                        continue
+                    cls = cls_at.get(q, 'novel')
+                    if cls not in agg:
+                        agg[cls] = [0., 0]
+                    agg[cls][0] += ce[0, p].item()
+                    agg[cls][1] += 1
+            base += len(s)
+        out[name] = {k: (v[0] / max(1, v[1]), v[1])
+                     for k, v in agg.items()}
+    return out
+
+
 def main():
     dev = sys.argv[1] if len(sys.argv) > 1 else 'cuda'
     mode = sys.argv[2] if len(sys.argv) > 2 else 'selective'
@@ -237,24 +320,60 @@ def main():
                  if a.startswith('days')), DAYS)
     seed = next((int(a[4:]) for a in sys.argv
                  if a.startswith('seed')), 0)
+    cont = 'cont' in sys.argv
+    hkey = 'hkey' in sys.argv
+    dense = 'dense' in sys.argv
+    ctxk = 'ctxk' in sys.argv
+    memcarry = 'memcarry' in sys.argv
     r = random.Random(seed)
-    texts = books(per_language=80, seed=0)[LANG]
-    # episodes are pieces of the book; held-out continuation
-    # never seen in the cycle
-    all_pieces = []
-    for t in texts:
-        for a in range(0, len(t) - L, L):
-            all_pieces.append([ord(c) for c in t[a:a + L]])
-    r.shuffle(all_pieces)
-    n_held = 16
-    held, pool = all_pieces[:n_held], all_pieces[n_held:]
-    print('material: %d pieces of %d chars, %d held-out' % (
-        len(pool), L, n_held), flush=True)
+    if cont:
+        # continuous reading: pieces in book order from the
+        # long novels — one uninterrupted stream; training on
+        # the first part, evaluation on the continuation
+        all_pieces = []
+        for f in sorted(glob.glob(os.path.expanduser(
+                '~/ncm-lab/libri_lunghi/*.txt'))):
+            t = open(f, encoding='utf-8',
+                     errors='replace').read()
+            for a in range(0, len(t) - L, L):
+                all_pieces.append(
+                    [ord(c) for c in t[a:a + L]])
+        n_held = 16
+        ntrain = days * EP_DAY
+        pool = all_pieces[:ntrain]
+        held = all_pieces[ntrain:ntrain + n_held]
+        print('material: continuous stream, %d training '
+              'pieces then %d continuation pieces' % (
+                  len(pool), len(held)), flush=True)
+    else:
+        texts = books(per_language=80, seed=0)[LANG]
+        # episodes are pieces of the book; held-out
+        # continuation never seen in the cycle
+        all_pieces = []
+        for t in texts:
+            for a in range(0, len(t) - L, L):
+                all_pieces.append([ord(c) for c in t[a:a + L]])
+        r.shuffle(all_pieces)
+        n_held = 16
+        held, pool = all_pieces[:n_held], all_pieces[n_held:]
+        print('material: %d pieces of %d chars, %d held-out'
+              % (len(pool), L, n_held), flush=True)
 
     vocab, nv = vocab_from_sequences(pool + held)
     torch.manual_seed(seed)
-    core = MM.MultiUniverse(nv, K=3, pair=True, symbol=True,
-                            mem_cap=1024, branch_gain=True)
+    # hkey: h-keyed traces with symbol values — the pair key
+    # saturates on character text (few hundred bigrams cover
+    # everything, no event addressing); the non-pair key is the
+    # state that predicted, the value the symbol — the value
+    # format measured decisive in check_decode, never tried on
+    # text before
+    core = MM.MultiUniverse(nv, K=3, pair=not hkey, symbol=True,
+                            mem_cap=1024, branch_gain=True,
+                            dense=dense, ctxk=ctxk)
+    # memcarry: the night is continuous re-reading — memory
+    # spans training steps, so repetitions of the material
+    # train the channel at real distances
+    core._mem_carry = memcarry
     core.to(dev).eval()
     head = PredictionHead(nv, core.enc.tok.embedding_dim).to(dev)
     tmp = tempfile.TemporaryDirectory()
@@ -269,8 +388,21 @@ def main():
     for g in range(days):
         day = pool[cursor:cursor + EP_DAY]
         cursor += EP_DAY
-        mem, surp = read(core, head, day, vocab, dev,
-                         mem0=mem, gw=gw)
+        if cont:
+            # continuous reading is ONE stream: pieces read in
+            # sequence, memory chained across the whole day —
+            # batching them would fragment the episode into 12
+            # parallel streams that never share state, and the
+            # eval stream memory would cover only every 12th
+            # piece. Reading is no-grad: the cost is small
+            surp = []
+            for piece in day:
+                mem, sp = read(core, head, [piece], vocab, dev,
+                               mem0=mem, gw=gw)
+                surp += sp
+        else:
+            mem, surp = read(core, head, day, vocab, dev,
+                             mem0=mem, gw=gw)
         replay_all = gw.sleep(replay='verbatim')
         for ep in replay_all:
             birth.setdefault(tuple(ep), g)
@@ -318,18 +450,32 @@ def main():
 
     print('held-out loss: %.3f' % heldout(
         core, head, held, vocab, dev), flush=True)
-    ru = reuse_eval(core, head, held, pool[:days * EP_DAY],
-                    vocab, dev)
+    if cont:
+        ru = reuse_eval_stream(
+            core, head, pool[:days * EP_DAY], held, vocab,
+            dev, mem)
+        classes = ('near-cons', 'near-clash',
+                   'mid-cons', 'mid-clash',
+                   'far-cons', 'far-clash', 'novel')
+    else:
+        ru = reuse_eval(
+            core, head, held, pool[:days * EP_DAY], vocab,
+            dev)
+        classes = ('early-cons', 'early-clash',
+                   'mid-cons', 'mid-clash',
+                   'late-cons', 'late-clash', 'novel')
     for nm in ('intact', 'emptied'):
         print('reuse[%s]:' % nm, flush=True)
-        for cls in ('early-cons', 'early-clash',
-                    'mid-cons', 'mid-clash',
-                    'late-cons', 'late-clash', 'novel'):
+        for cls in classes:
             if cls in ru[nm]:
                 v, n = ru[nm][cls]
                 print('  %-11s %.3f  (n=%d)' % (cls, v, n),
                       flush=True)
-    mp = '/tmp/active_model_%s_seed%d.pt' % (mode, seed)
+    mp = '/tmp/active_model_%s_seed%d%s%s%s%s%s.pt' % (
+        mode, seed, '_cont' if cont else '',
+        '_hkey' if hkey else '', '_dense' if dense else '',
+        '_ctxk' if ctxk else '',
+        '_memcarry' if memcarry else '')
     torch.save({'core': core.state_dict(),
                 'head': head.state_dict(),
                 'vocab': vocab}, mp)

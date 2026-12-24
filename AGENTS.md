@@ -17,3 +17,12 @@
   with OOM if a long experiment holds the card; rerun when idle.
 - Push over SSH (`git@github.com:czz/murlen`); HTTPS has no
   credentials.
+- Memory state is batched: `mem` rows follow the batch slots of
+  whatever run produced them. Passing them to a forward with a
+  different batch size silently discards the whole buffer
+  (`len(mem0)==B` validation) — slice a single row for single-stream
+  evaluation. This bug invalidated a full series of intact/emptied
+  comparisons; exact cross-arm identity in measurements is a red
+  flag, not a result.
+- When a measurement is the reason for a design decision, save the
+  model checkpoint: evaluations evolve and re-training costs hours.

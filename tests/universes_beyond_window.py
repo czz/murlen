@@ -27,7 +27,8 @@ from murlen.bridge import (vocab_from_sequences, tensorize,  # noqa: E402
                            PredictionHead, PAD_ID,
                            AdaptiveBatch, _vram,
                            _reset_peak, _peak, _empty_cache,
-                           _rebind_tables, MAX_WAIT)
+                           _rebind_tables, MAX_WAIT,
+                           _write_surprise)
 
 CTX, STEPS, K, BATCH = 1024, 200, 3, 1
 FIRST = 64          # first symbols of the window: the edge
@@ -128,18 +129,19 @@ def symbol_surprise(lo, Y):
 
 
 def step(core, head, opt, W, sel, dev, stat=None,
-         tables=None):
+         tables=None, memstate=None):
     """With ANOMALY the forward runs inside detect_anomaly:
     the traceback of the nan node names the creation site."""
     if ANOMALY:
         with torch.autograd.detect_anomaly():
             return _step(core, head, opt, W, sel, dev, stat,
-                         tables)
-    return _step(core, head, opt, W, sel, dev, stat, tables)
+                         tables, memstate)
+    return _step(core, head, opt, W, sel, dev, stat, tables,
+                 memstate)
 
 
 def _step(core, head, opt, W, sel, dev, stat=None,
-          tables=None):
+          tables=None, memstate=None):
     """One step on the 2 windows in sequence: z exits the first
     and enters the second, the gradient crosses the edge.
     With it the scratchpad (episodic trace). stat counts the
@@ -151,6 +153,25 @@ def _step(core, head, opt, W, sel, dev, stat=None,
     trace written in one window must still mean something in
     the next. Redrawn per step, never inside it."""
     z, mem, loss = None, None, 0.
+    if memstate is not None:
+        # memory carried across steps: the night is continuous
+        # re-reading, not isolated episodes — repetitions of the
+        # material span steps, and without carry the channel never
+        # trains at the distances it is tested on. Content
+        # addressing makes the row-to-episode migration harmless:
+        # traces are of the same stream whoever replays them
+        mem = memstate[0]
+        if mem is not None and len(mem):
+            # rows are interchangeable slots (content addressing):
+            # adapt the count to the batch instead of letting the
+            # forward validation drop the whole buffer on every
+            # batch-size change
+            nb = len(sel)
+            if len(mem) > nb:
+                mem = mem[:nb]
+            elif len(mem) < nb:
+                mem = mem + [mem[0].new_zeros(0, mem[0].size(1))
+                             for _ in range(nb - len(mem))]
     for wi_, (ids, pad) in enumerate(W):
         X, Y = ids[sel, :-1], ids[sel, 1:]
         if tables is not None:
@@ -160,7 +181,11 @@ def _step(core, head, opt, W, sel, dev, stat=None,
                     z0=z.detach() if z is not None and
                     (getattr(core, '_zdetach', False) or
                      getattr(core, '_zdetach_window', False))
-                    else z, mem0=mem)
+                    else z, mem0=mem,
+                    write=_write_surprise(head, X)
+                    if core.mem_on and core.block_size
+                    and core.block_size < X.size(1)
+                    else None)
         if stat is not None and not stat[3] and (
                 not torch.isfinite(h).all() or
                 (z is not None and not
@@ -248,6 +273,8 @@ def _step(core, head, opt, W, sel, dev, stat=None,
                     print('   grad dump failed: %s' % e,
                           flush=True)
         opt.zero_grad()
+    if memstate is not None:
+        memstate[0] = mem
     return loss.item()
 
 
@@ -280,6 +307,7 @@ def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
     ).manual_seed(seed), []
     ad = AdaptiveBatch(batch, win)
     hist = []
+    memstate = None
     stat = [0, 0, 0, 0, 0.]
     last_ok = -1
     for i in range(steps):
@@ -301,8 +329,12 @@ def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
                     prob=rebind if isinstance(
                         rebind, float) else 1.).to(dev)
             try:
+                if getattr(core, '_mem_carry', False) \
+                        and memstate is None:
+                    memstate = [None]
                 hist.append(step(core, head, opt, W, sel,
-                                 dev, stat, tables))
+                                 dev, stat, tables,
+                                 memstate=memstate))
                 order = order[nb:]
                 break
             except RuntimeError as e:

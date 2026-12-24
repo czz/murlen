@@ -265,14 +265,31 @@ class Scratchpad(nn.Module):
     choose what will be needed."""
 
     def __init__(self, d=D, nhead=NHEAD, learned_write=False,
-                 pair=False, anchor=False):
+                 pair=False, anchor=False, symbol=False, ctxk=False):
         super().__init__()
         self.anchor = anchor and pair
+        self.ctxk = ctxk
         with torch.random.fork_rng():
             self.read = nn.MultiheadAttention(
                 d, nhead, batch_first=True)
             self.write_gate = nn.Linear(d, 1) \
                 if learned_write else None
+            if ctxk:
+                # learned contextual keys: nonlinear networks build
+                # the addressing the natural h-signature does not
+                # give (measured: rank of the correct trace at
+                # chance level even with full coverage). Linear
+                # projections would collapse into the read MHA —
+                # the nonlinearity is the point. Applied at READ
+                # time over the stored raw rows: traces are
+                # detached snapshots, write-time application would
+                # never receive gradient. Input is the full row
+                # [h, emb(s_p)] for keys, [h, emb(current)] for
+                # queries — symmetric substrate
+                self.knet = nn.Sequential(
+                    nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, d))
+                self.qnet = nn.Sequential(
+                    nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, d))
             # symbol-pair keys: the trace is addressed by the
             # [s_{p-1}, s_p] binding, not by h — the reading query
             # projects h into key space (2d)
@@ -292,7 +309,7 @@ class Scratchpad(nn.Module):
         # gate lowers) — starting high gives qpair gradient to
         # learn addressing
         self.lam = nn.Parameter(torch.tensor(
-            1. if pair else 0.1))
+            1. if (pair or symbol) else 0.1))
 
     def select_values(self, v, pad_j):
         """(B,N) bool: positions above the quartile fence
@@ -321,7 +338,7 @@ class MultiUniverse(nn.Module):
                  block_size=None, nhead=NHEAD, ctx=CTX, jitter=JITTER,
                  mem=None, mem_gate=False, pair=False,
                  anchor=False, symbol=False, mem_cap=None,
-                 branch_gain=False):
+                 branch_gain=False, dense=False, ctxk=False):
         super().__init__()
         if d % nhead:
             raise ValueError('d=%d is not divisible by nhead=%d'
@@ -378,10 +395,18 @@ class MultiUniverse(nn.Module):
         # It does not depend on K: grow() does not need to touch it
         self.scratchpad = Scratchpad(
             d, nhead, learned_write=mem_gate,
-            pair=pair, anchor=anchor) if mem else None
+            pair=pair, anchor=anchor,
+            symbol=symbol, ctxk=ctxk) if mem else None
         self._pair = pair
         self._anchor = anchor and pair
         self._symbol = symbol
+        self._ctxk = ctxk
+        # dense writing: every position leaves a trace, not only
+        # the surprising ones. The surprise fence cannot serve
+        # reuse — the first occurrence of a reusable context is
+        # ordinary text, and the value of a memory is known only
+        # in hindsight. Write everything, let retrieval decide
+        self._dense = dense
         self._mem_cap = mem_cap or MEM_CAP
         self._pairs = None
         self._mem = []
@@ -528,7 +553,7 @@ class MultiUniverse(nn.Module):
                 sd['comm.read.' + k] = v
         return super().load_state_dict(sd, strict)
 
-    def _read_scratchpad(self, h_j, pairs=None):
+    def _read_scratchpad(self, h_j, pairs=None, emb=None):
         """Positions query traces by content."""
         B, d = h_j.size(0), h_j.size(2)
         if not self._mem:
@@ -571,18 +596,42 @@ class MultiUniverse(nn.Module):
                 kpm[:, None, :], float('-inf')
             ).softmax(-1).nan_to_num(0.)
             return h_j + self.scratchpad.lam * (att @ vv)
-        kv = h_j.new_zeros(B, S, d)
+        # non-pair rows are (h key, emb value), width 2d, exactly
+        # in symbol mode — no width sniffing of the first row
+        wide = self._symbol
+        kv = h_j.new_zeros(B, S, 2 * d if wide else d)
         kpm = torch.ones(B, S, dtype=torch.bool,
                          device=h_j.device)
         for b in range(B):
             if n[b]:
                 kv[b, :n[b]] = self._mem[b]
                 kpm[b, :n[b]] = False
+        if wide:
+            if self._ctxk and emb is not None:
+                # learned contextual keys, computed at read time
+                # over the raw rows — gradient reaches knet/qnet
+                # through every read. Query substrate is symmetric:
+                # [h, emb of the current symbol]
+                sp = self.scratchpad
+                kk = sp.knet(kv)
+                qq = sp.qnet(torch.cat([h_j, emb], -1))
+                att = qq @ kk.transpose(1, 2) / d ** .5
+                att = att.masked_fill(
+                    kpm[:, None, :], float('-inf')
+                ).softmax(-1).nan_to_num(0.)
+                return h_j + sp.lam * (att @ kv[:, :, d:])
+            # (h key, emb value) rows: the query meets the state
+            # that predicted, the answer is the symbol
+            return h_j + self.scratchpad.lam * \
+                self.scratchpad.read(
+                    h_j, kv[:, :, :d], kv[:, :, d:],
+                    key_padding_mask=kpm,
+                    need_weights=False)[0]
         return h_j + self.scratchpad.lam * self.scratchpad.read(
             h_j, kv, kv, key_padding_mask=kpm,
             need_weights=False)[0]
 
-    def annotate(self, h, surprise, pad, pairs=None):
+    def annotate(self, h, surprise, pad, pairs=None, emb=None):
         """Consolidate: positions whose symbol surprised the model
         leave a trace in the scratchpad — prediction error decides
         what deserves memory (geometric novelty was not enough:
@@ -604,7 +653,8 @@ class MultiUniverse(nn.Module):
         if not self.mem_on:
             return
         width = 3 * h.size(2) if self._pair \
-            else h.size(2)
+            else (2 * h.size(2) if self._symbol
+                  else h.size(2))
         if not self._mem:
             self._mem = [h.new_zeros(0, width)
                          for _ in range(h.size(0))]
@@ -663,14 +713,33 @@ class MultiUniverse(nn.Module):
                     self._mem[b] = torch.cat(
                         [self._mem[b], new])[-self._mem_cap:]
         else:
-            s = surprise.clone()
-            s[:, 0] = float('inf')
-            sel = self.scratchpad.select_values(s, pad)
-            for b in range(h.size(0)):
-                new = h[b][sel[b]].detach()
-                if new.size(0):
-                    self._mem[b] = torch.cat(
-                        [self._mem[b], new])[-self._mem_cap:]
+            if self._dense:
+                sel = ~pad
+            else:
+                s = surprise.clone()
+                s[:, 0] = float('inf')
+                sel = self.scratchpad.select_values(s, pad)
+            if self._symbol:
+                # h-keyed traces with the symbol as value: the key
+                # is the state that predicted (content addressing),
+                # the recalled content is the symbol itself — the
+                # value format measured decisive in check_decode.
+                # Rows are (h key, emb value), width 2d
+                if emb is None:
+                    emb = self._emb[:, :h.size(1)]
+                for b in range(h.size(0)):
+                    key = h[b][sel[b]].detach()
+                    val = emb[b][sel[b]].detach()
+                    if key.size(0):
+                        new = torch.cat([key, val], -1)
+                        self._mem[b] = torch.cat(
+                            [self._mem[b], new])[-self._mem_cap:]
+            else:
+                for b in range(h.size(0)):
+                    new = h[b][sel[b]].detach()
+                    if new.size(0):
+                        self._mem[b] = torch.cat(
+                            [self._mem[b], new])[-self._mem_cap:]
         return self._mem or None
 
     def forward(self, ids, pad, causal=False, z0=None,
@@ -682,7 +751,8 @@ class MultiUniverse(nn.Module):
             # the shape does not match, restart empty — same rule
             # as z0
             width = 3 * h.size(2) if self._pair \
-                else h.size(2)
+                else (2 * h.size(2) if self._symbol
+                      else h.size(2))
             ok = mem0 is not None and len(mem0) == B
             if ok:
                 try:
@@ -694,10 +764,12 @@ class MultiUniverse(nn.Module):
             self._mem = [m.clone() for m in mem0] if ok \
                 else [h.new_zeros(0, width)
                       for _ in range(B)]
+            if self._pair or self._symbol:
+                self._emb = self.enc.tok(ids)
             if self._pair:
                 # trace keys: position p is addressed by the binding
                 # of the two symbols that produce it (s_{p-1}, s_p)
-                emb = self.enc.tok(ids)
+                emb = self._emb
                 prev = torch.cat(
                     [emb.new_zeros(B, 1, emb.size(2)),
                      emb[:, :-1]], 1)
@@ -743,7 +815,10 @@ class MultiUniverse(nn.Module):
                 h_j = self._read_scratchpad(
                     h_j,
                     self._pairs[:, a:a + self.block_size]
-                    if self._anchor else None)
+                    if self._anchor else None,
+                    self._emb[:, a:a + self.block_size]
+                    if (self._ctxk and self._symbol
+                        and not self._pair) else None)
             for _ in range(self.T):
                 z_new, g_c = self.upd(z, h_j, p_j)
                 z = z + (self.gate + g_c).sigmoid() * (
@@ -776,7 +851,10 @@ class MultiUniverse(nn.Module):
                     write(a, h_j, p_j)
                     if write else None, p_j,
                     self._pairs[:, a:a + self.block_size]
-                    if self._pair else None)
+                    if self._pair else None,
+                    self._emb[:, a:a + self.block_size]
+                    if (self._symbol and not self._pair)
+                    else None)
         return z, torch.cat(hs, 1)
 
 
