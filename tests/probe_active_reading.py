@@ -341,7 +341,9 @@ def main():
         n_held = 16
         ntrain = days * EP_DAY
         pool = all_pieces[:ntrain]
-        held = all_pieces[ntrain:ntrain + n_held]
+        # pinned far ahead of any arm's reading span: arms
+        # of different lengths stay comparable
+        held = all_pieces[1000:1000 + n_held]
         print('material: continuous stream, %d training '
               'pieces then %d continuation pieces' % (
                   len(pool), len(held)), flush=True)
@@ -382,6 +384,8 @@ def main():
 
     print('=== active reading: %d days, mode=%s seed=%d ==='
           % (days, mode, seed), flush=True)
+    ckptevery = next((int(a[9:]) for a in sys.argv
+                      if a.startswith('ckptevery')), 0)
     mem = None
     cursor = 0
     birth = {}
@@ -447,6 +451,20 @@ def main():
                   hist[0], sum(hist[-10:]) / 10,
                   sum(surp) / len(surp),
                   n_today, n_recent, n_old), flush=True)
+        if ckptevery and (g + 1) % ckptevery == 0:
+            ho = heldout(core, head, held, vocab, dev)
+            torch.save({'core': core.state_dict(),
+                        'head': head.state_dict(),
+                        'vocab': vocab, 'day': g},
+                       os.path.expanduser(
+                           '~/murlen-checkpoints/'
+                           'crossover_%s_seed%d_day%d.pt')
+                       % (mode, seed, g))
+            print('crossover day %d: chars-read %dk, '
+                  'held-out %.3f (chance %.3f)' % (
+                      g, (g + 1) * EP_DAY * L // 1000,
+                      ho, torch.log(torch.tensor(float(nv - 2)))),
+                  flush=True)
 
     print('held-out loss: %.3f' % heldout(
         core, head, held, vocab, dev), flush=True)

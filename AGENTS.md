@@ -26,3 +26,9 @@
   flag, not a result.
 - When a measurement is the reason for a design decision, save the
   model checkpoint: evaluations evolve and re-training costs hours.
+- Never write checkpoints to /tmp: it is a small tmpfs (7.8GB) that
+  filled up mid-save and killed a multi-hour run, and it vanishes on
+  reboot. Checkpoints go to ~/murlen-checkpoints/ on real disk.
+- Long experiment processes must be launched with `setsid nohup ...
+  < /dev/null &`: a plain `&` (even with nohup) gets killed with the
+  process group when the desktop session closes.
