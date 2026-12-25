@@ -29,6 +29,17 @@
 - Never write checkpoints to /tmp: it is a small tmpfs (7.8GB) that
   filled up mid-save and killed a multi-hour run, and it vanishes on
   reboot. Checkpoints go to ~/murlen-checkpoints/ on real disk.
-- Long experiment processes must be launched with `setsid nohup ...
-  < /dev/null &`: a plain `&` (even with nohup) gets killed with the
-  process group when the desktop session closes.
+- Long experiment processes must be launched as systemd user
+  services: `systemd-run --user --unit=<name> /usr/bin/bash -c
+  '.venv/bin/python script > /tmp/log 2>&1'`. `setsid nohup` is
+  NOT sufficient — the desktop app's shutdown cleanup kills its
+  whole process tree including detached sessions; a systemd unit
+  lives outside that tree (verified: service survived, detached
+  process died at the same step twice).
+- mem-carry training chains the backward graph across steps:
+  RAM grows linearly with batch x steps-per-night. At batch 16 a
+  50-step chunk needs ~25-30GB — the 15GB machine OOM-kills the
+  process reproducibly mid-chunk (and memory pressure from these
+  runs has crashed the desktop itself). Small batch is not just
+  the healthy regime: it is the only affordable one on this
+  hardware. Checkpoints and corpus copies belong on real disk.
