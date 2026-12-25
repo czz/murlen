@@ -279,7 +279,8 @@ def _step(core, head, opt, W, sel, dev, stat=None,
 
 
 def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
-          seed=0, head=None, lam_open=0, rebind=False):
+          seed=0, head=None, lam_open=0, rebind=False,
+          opt=None, sched=None):
     """lam_open>0: in the first N steps the scratchpad gate
     cannot close below 1 — the channel has a trial period
     before being judged (at high N the immature retrieval
@@ -295,12 +296,14 @@ def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
             max(vocab.values()) + 1,
             core.enc.tok.embedding_dim)
     head.to(dev)
-    opt = torch.optim.AdamW(
-        list(core.parameters()) + list(head.parameters()),
-        lr=3e-4)
-    w = min(200, steps // 5)
-    sched = torch.optim.lr_scheduler.LambdaLR(
-        opt, lambda i: min(1., (i + 1) / max(1, w)))
+    if opt is None:
+        opt = torch.optim.AdamW(
+            list(core.parameters()) + list(head.parameters()),
+            lr=3e-4)
+    if sched is None:
+        w = min(200, steps // 5)
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda i: min(1., (i + 1) / max(1, w)))
     B = W[0][0].size(0)
     win = W[0][0].size(1)
     gen, order = torch.Generator(
