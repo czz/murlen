@@ -43,3 +43,10 @@
   runs has crashed the desktop itself). Small batch is not just
   the healthy regime: it is the only affordable one on this
   hardware. Checkpoints and corpus copies belong on real disk.
+- Mixed-length corpora (e.g. 256-long episodes beside 1024-long
+  pieces) create fully-padded rows in the chunks beyond a row's
+  length; a batch drawn only from short rows has zero valid
+  targets and cross_entropy returns nan WITH ZERO GRADIENTS —
+  no skip counter fires, the step is silently void. `_ce` now
+  defines empty supervision as zero signal. A nan loss print
+  with finite gnorm and skipped=0 is this signature exactly.
