@@ -64,25 +64,3 @@
   Python, cubic — fine for targeted probes of a few hundred
   activation points at a time.
 
-# Brick 3 — homeostatic night size (design registered 26 Dec)
-
-Measured constraints: the dose bell survives mixing; WHO is
-rehearsed is irrelevant (surprise-proportional allocation
-REFUTED in the 40-day mixdecay arm — slightly worse than
-control); only total dose matters; drift ignites at archive
-saturation; its vital signature is end-of-night loss collapsing
-to 0.3-0.6 in late life. Before touching code: biological
-report on how sleep ENDS (adenosine homeostat, NREM/REM
-termination, Tononi synaptic homeostasis — sleep as
-renormalisation, not only engraving). Candidate mechanisms,
-one causal line at a time: (A) night size proportional to the
-day's aggregated surprise; (B) stop at the measured golden
-engraving depth ~2.2 nats; (C) sparse compressed replay events,
-few per episode per night; (D) slope-based closure (night ends
-when loss stops descending). Measurement design: the sick
-organism is already saved — `crossover_mixsel_seed0_day39.pt`
-(held-out 5.664, actively drifting). 10-day continuations in
-vitro, one arm per candidate + unchanged control; the right
-brick must arrest or reverse the drift against the control's
-+0.1/5days. Cost ~1h per arm instead of 5h in vivo. Predictions
-to be registered formally when the front opens.
