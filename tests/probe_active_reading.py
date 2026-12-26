@@ -435,7 +435,7 @@ def main():
         p_g = round(DAY_STEPS * n_g / max(1, n_g + n_r))
         hist = []
         dose = []
-        if mode in ('mixsel', 'mixdecay'):
+        if mode in ('mixsel', 'mixdecay', 'mixdepth'):
             # the biologically-grounded night: ONE mixed corpus.
             # Slow-wave sleep interleaves novel traces with
             # cortical background — never blocked rehearsal
@@ -467,10 +467,43 @@ def main():
             else:
                 rep_rows = [list(ep) for ep in replay]
             mixed = [[vocab[c] for c in piece] for piece in day]                 + rep_rows                 + [[vocab[c] for c in piece] for piece in back]
-            hist, head = train(
-                core, windows_ids(mixed, dev), vocab, dev,
-                steps=DAY_STEPS, batch=8, head=head, seed=g,
-                dose=dose)
+            if mode == 'mixdepth':
+                # the night that closes itself — the second form
+                # of brick 3 after the mixdecay refutation and
+                # the sick-dish verdict. Training proceeds in
+                # 25-step chunks under one continuous optimizer
+                # (the dish protocol) and ends when the mean
+                # loss of the last chunk — the engraving depth,
+                # an internal quantity the organism reads while
+                # sleeping — reaches the measured golden depth
+                # 2.2 nats. The cap is documented compute
+                # safety, not biology. The homeostatic
+                # signature under test: closure time must
+                # shrink with age (young nights long, saturated
+                # nights short) and the drift must arrest.
+                opt = torch.optim.AdamW(
+                    list(core.parameters())
+                    + list(head.parameters()), lr=3e-4)
+                wmix = windows_ids(mixed, dev)
+                done = 0
+                while done < 300:
+                    h, head = train(
+                        core, wmix, vocab, dev, steps=25,
+                        batch=8, head=head,
+                        seed=g * 1000 + done, opt=opt,
+                        dose=dose)
+                    hist += h
+                    done += 25
+                    if sum(h) / len(h) <= 2.2:
+                        break
+                print('day %d: night closed at %d steps '
+                      '(depth %.3f)' % (
+                          g, done, sum(h) / len(h)), flush=True)
+            else:
+                hist, head = train(
+                    core, windows_ids(mixed, dev), vocab, dev,
+                    steps=DAY_STEPS, batch=8, head=head, seed=g,
+                    dose=dose)
         else:
             if p_g:
                 h, head = train(core, windows(day, vocab, dev),
