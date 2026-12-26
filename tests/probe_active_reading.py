@@ -433,17 +433,35 @@ def main():
         n_g, n_r = len(day), len(replay)
         p_g = round(DAY_STEPS * n_g / max(1, n_g + n_r))
         hist = []
-        if p_g:
-            h, head = train(core, windows(day, vocab, dev),
-                            vocab, dev, steps=p_g, batch=8,
-                            head=head, seed=g)
-            hist += h
-        if n_r and DAY_STEPS - p_g:
-            h, head = train(
-                core, windows_ids(replay, dev), vocab,
-                dev, steps=DAY_STEPS - p_g, batch=8,
-                head=head, seed=g)
-            hist += h
+        if mode == 'mixsel':
+            # the biologically-grounded night: ONE mixed corpus.
+            # Slow-wave sleep interleaves novel traces with
+            # cortical background — never blocked rehearsal
+            # (blocked new-material training causes irrecoverable
+            # damage to the old, and mixing decouples engraving
+            # from corrosion: the interleaving dish). Day pieces,
+            # replay episodes and an equal-replay-count sample of
+            # already-read pieces become one corpus in id space,
+            # one training, shuffled batches — no blocks.
+            bg_pool = pool[:cursor - EP_DAY]
+            n_bg = min(len(replay), len(bg_pool))
+            back = rs.sample(bg_pool, n_bg) if n_bg else []
+            mixed = [[vocab[c] for c in piece] for piece in day]                 + [list(ep) for ep in replay]                 + [[vocab[c] for c in piece] for piece in back]
+            hist, head = train(
+                core, windows_ids(mixed, dev), vocab, dev,
+                steps=DAY_STEPS, batch=8, head=head, seed=g)
+        else:
+            if p_g:
+                h, head = train(core, windows(day, vocab, dev),
+                                vocab, dev, steps=p_g, batch=8,
+                                head=head, seed=g)
+                hist += h
+            if n_r and DAY_STEPS - p_g:
+                h, head = train(
+                    core, windows_ids(replay, dev), vocab,
+                    dev, steps=DAY_STEPS - p_g, batch=8,
+                    head=head, seed=g)
+                hist += h
         print('day %d: archive=%d, replay=%d, loss %.3f '
               '-> %.3f, wake-surprise %.3f, replay-age '
               'today/recent/old=%d/%d/%d' % (

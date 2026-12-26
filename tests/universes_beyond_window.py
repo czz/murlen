@@ -111,6 +111,14 @@ def windows(seqs, vocab, dev):
 
 
 def _ce(logits, y):
+    # empty supervision (every target padded — happens to short
+    # rows in the chunks beyond their length when the corpus
+    # mixes lengths) is not a nan: it is no evidence at all.
+    # The mean over an empty set is undefined, and undefined
+    # here means zero signal — cross_entropy would return nan
+    # with zero gradients, poisoning every printed loss.
+    if not (y != PAD_ID).any():
+        return logits.sum() * 0.
     return nn.functional.cross_entropy(
         logits.flatten(0, 1), y.flatten(), ignore_index=PAD_ID)
 
