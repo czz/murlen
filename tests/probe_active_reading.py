@@ -426,6 +426,7 @@ def main():
             order = sorted(range(len(cand)),
                            key=lambda i: -scored[i])
             replay = [cand[i] for i in order[:RCAP]]
+            rep_scores = [scored[i] for i in order[:RCAP]]
         ages = [g - birth.get(tuple(ep), g) for ep in replay]
         n_today = sum(1 for a in ages if a == 0)
         n_recent = sum(1 for a in ages if 1 <= a <= 2)
@@ -434,7 +435,7 @@ def main():
         p_g = round(DAY_STEPS * n_g / max(1, n_g + n_r))
         hist = []
         dose = []
-        if mode == 'mixsel':
+        if mode in ('mixsel', 'mixdecay'):
             # the biologically-grounded night: ONE mixed corpus.
             # Slow-wave sleep interleaves novel traces with
             # cortical background — never blocked rehearsal
@@ -444,10 +445,28 @@ def main():
             # replay episodes and an equal-replay-count sample of
             # already-read pieces become one corpus in id space,
             # one training, shuffled batches — no blocks.
+            # mixdecay: replay rate per episode is proportional
+            # to its current surprise — the biological allocation
+            # (familiar material is replayed less, the dose closes
+            # by itself). Copies in the corpus sum to the episode
+            # count: same budget, weighted allocation, no new
+            # constants — an episode that no longer surprises
+            # exits the diet on its own.
             bg_pool = pool[:cursor - EP_DAY]
             n_bg = min(len(replay), len(bg_pool))
             back = rs.sample(bg_pool, n_bg) if n_bg else []
-            mixed = [[vocab[c] for c in piece] for piece in day]                 + [list(ep) for ep in replay]                 + [[vocab[c] for c in piece] for piece in back]
+            if mode == 'mixdecay' and replay:
+                tot = sum(rep_scores)
+                if tot > 0:
+                    rep_rows = []
+                    for ep, sc in zip(replay, rep_scores):
+                        rep_rows += [list(ep)] * round(
+                            len(replay) * sc / tot)
+                else:
+                    rep_rows = [list(ep) for ep in replay]
+            else:
+                rep_rows = [list(ep) for ep in replay]
+            mixed = [[vocab[c] for c in piece] for piece in day]                 + rep_rows                 + [[vocab[c] for c in piece] for piece in back]
             hist, head = train(
                 core, windows_ids(mixed, dev), vocab, dev,
                 steps=DAY_STEPS, batch=8, head=head, seed=g,
