@@ -433,6 +433,7 @@ def main():
         n_g, n_r = len(day), len(replay)
         p_g = round(DAY_STEPS * n_g / max(1, n_g + n_r))
         hist = []
+        dose = []
         if mode == 'mixsel':
             # the biologically-grounded night: ONE mixed corpus.
             # Slow-wave sleep interleaves novel traces with
@@ -449,25 +450,27 @@ def main():
             mixed = [[vocab[c] for c in piece] for piece in day]                 + [list(ep) for ep in replay]                 + [[vocab[c] for c in piece] for piece in back]
             hist, head = train(
                 core, windows_ids(mixed, dev), vocab, dev,
-                steps=DAY_STEPS, batch=8, head=head, seed=g)
+                steps=DAY_STEPS, batch=8, head=head, seed=g,
+                dose=dose)
         else:
             if p_g:
                 h, head = train(core, windows(day, vocab, dev),
                                 vocab, dev, steps=p_g, batch=8,
-                                head=head, seed=g)
+                                head=head, seed=g, dose=dose)
                 hist += h
             if n_r and DAY_STEPS - p_g:
                 h, head = train(
                     core, windows_ids(replay, dev), vocab,
                     dev, steps=DAY_STEPS - p_g, batch=8,
-                    head=head, seed=g)
+                    head=head, seed=g, dose=dose)
                 hist += h
         print('day %d: archive=%d, replay=%d, loss %.3f '
-              '-> %.3f, wake-surprise %.3f, replay-age '
-              'today/recent/old=%d/%d/%d' % (
+              '-> %.3f, wake-surprise %.3f, dose=%dk tok, '
+              'replay-age today/recent/old=%d/%d/%d' % (
                   g, len(st.active('episode')), n_r,
                   hist[0], sum(hist[-10:]) / 10,
                   sum(surp) / len(surp),
+                  int(sum(dose) / 1000),
                   n_today, n_recent, n_old), flush=True)
         if ckptevery and (g + 1) % ckptevery == 0:
             ho = heldout(core, head, held, vocab, dev)

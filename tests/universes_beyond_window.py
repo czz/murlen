@@ -207,6 +207,12 @@ def _step(core, head, opt, W, sel, dev, stat=None,
                   flush=True)
         lo = head(h)
         loss = loss + _ce(lo, Y)
+        if stat is not None and len(stat) > 5:
+            # the dose in physical units: supervised target
+            # positions. Steps are not doses — a step on a
+            # batch of 2 is a third of one on a batch of 8,
+            # and padded positions supervise nothing
+            stat[5] += int((Y != PAD_ID).sum())
         # consolidate: the positions whose symbol was
         # unexpected leave a trace for the windows after
         mem = core.annotate(h, symbol_surprise(lo, Y),
@@ -288,7 +294,7 @@ def _step(core, head, opt, W, sel, dev, stat=None,
 
 def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
           seed=0, head=None, lam_open=0, rebind=False,
-          opt=None, sched=None):
+          opt=None, sched=None, dose=None):
     """lam_open>0: in the first N steps the scratchpad gate
     cannot close below 1 — the channel has a trial period
     before being judged (at high N the immature retrieval
@@ -319,7 +325,7 @@ def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
     ad = AdaptiveBatch(batch, win)
     hist = []
     memstate = None
-    stat = [0, 0, 0, 0, 0.]
+    stat = [0, 0, 0, 0, 0., 0.]
     last_ok = -1
     for i in range(steps):
         free = _vram(dev)
@@ -397,6 +403,8 @@ def train(core, W, vocab, dev, steps=STEPS, batch=BATCH,
                       core.scratchpad.lam.item()
                       if core.scratchpad is not None else -1,
                       stat[0], stat[4]), flush=True)
+    if dose is not None:
+        dose.append(stat[5])
     return hist, head
 
 
