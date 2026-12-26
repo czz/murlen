@@ -50,3 +50,16 @@
   no skip counter fires, the step is silently void. `_ce` now
   defines empty supervision as zero signal. A nan loss print
   with finite gnorm and skipped=0 is this signature exactly.
+
+# Tools for future fronts
+
+- Alphabet campaign (not yet open): detecting emergent discrete
+  units in representations without choosing cluster counts by
+  hand — `~/Progetti/mertens-persistence/mertens_persistence.py`
+  has a verified GF(2) persistent-homology engine
+  (`persistence_bars`): features persisting across scales are
+  structure, short bars are noise, nothing chosen a priori.
+  Needs a Vietoris-Rips construction over point clouds (the
+  divisibility-complex part is RH-specific, unused); pure
+  Python, cubic — fine for targeted probes of a few hundred
+  activation points at a time.
