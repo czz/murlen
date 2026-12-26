@@ -51,7 +51,8 @@ from probe_active_reading import windows_ids, heldout  # noqa: E402
 L = 1024
 CHUNK, CAP = 25, 400
 GOLDEN_DEPTH = 2.2
-ARMS = ('ctrl', 'zero', 'd50', 'depthstop', 'slopestop', 'wd1')
+ARMS = ('ctrl', 'zero', 'd50', 'depthstop', 'slopestop', 'wd1',
+        'depthfine')
 
 
 def stream_pieces():
@@ -121,7 +122,11 @@ def main():
         while step < CAP:
             if arm == 'zero':
                 break
-            todo = CHUNK
+            # depthfine: the depth closure at fine granularity —
+            # the 25-step chunk straddles the golden depth (4.0
+            # at step 25, 1.46 at 50), so the coarse arm could
+            # not stop AT the bell minimum it was designed for
+            todo = 5 if arm == 'depthfine' else CHUNK
             if arm == 'd50' and step >= 50:
                 break
             hist, head = train(
@@ -132,7 +137,8 @@ def main():
             ho = heldout(core, head, held, vocab, dev)
             print('arm %s step %d: held-out %.3f, material %.3f'
                   % (arm, step, ho, mean), flush=True)
-            if arm == 'depthstop' and mean <= GOLDEN_DEPTH:
+            if arm in ('depthstop', 'depthfine') \
+                    and mean <= GOLDEN_DEPTH:
                 print('arm %s: depth closure at step %d '
                       '(material %.3f <= %.1f)'
                       % (arm, step, mean, GOLDEN_DEPTH),
