@@ -250,7 +250,7 @@ def mind():
 
     # cloud 1: the embeddings of the symbols — the alphabet
     # as the organism has shaped it in 40 days of life
-    emb = ck['core']['enc.tok.weight'][2:].tolist()
+    emb = core.enc.tok.weight.detach().cpu()[2:].tolist()
     print('mind: embedding cloud, %d symbols x %d dims'
           % (len(emb), len(emb[0])), flush=True)
     for deg, md in ((0, 1), (1, 2)):
@@ -274,6 +274,12 @@ def mind():
         for a in range(0, len(t) - 1024, 1024):
             pieces.append([ord(c) for c in t[a:a + 1024]])
     pieces = pieces[300:302]
+    if 'onepiece' in sys.argv:
+        # artefact-A control: hidden states of ONE continuous
+        # piece only — if the macro-separation survives inside
+        # a single text, it is not piece identity but the
+        # internal organisation of the reading dynamics
+        pieces = pieces[:1]
     import random as _r
     hs = []
     with torch.no_grad():
