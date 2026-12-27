@@ -178,6 +178,36 @@ def test_head_too_small():
                          head=PredictionHead(3, 32))
 
 
+def test_depth_close_fires_at_chunk_end():
+    """Closure by depth: when the chunk mean loss reaches the
+    depth, the night ends — len(hist) is the closure time, a
+    multiple of the chunk. A depth already crossed closes at
+    the first chunk end, whatever the corpus."""
+    seqs = repetitive_sequences()
+    vocab, n = vocab_from_sequences(seqs)
+    hist, _ = learn_prediction(model(n), seqs, vocab, steps=200,
+                               ctx=64, lr=3e-3, depth_close=1e9)
+    assert len(hist) == 25
+
+
+def test_depth_close_never_fires_spuriously():
+    """An unreachable depth never closes the night: the step
+    budget is the only cap."""
+    seqs = repetitive_sequences()
+    vocab, n = vocab_from_sequences(seqs)
+    hist, _ = learn_prediction(model(n), seqs, vocab, steps=40,
+                               ctx=64, lr=3e-3, depth_close=0.0)
+    assert len(hist) == 40
+
+
+def test_depth_close_off_by_default():
+    seqs = repetitive_sequences()
+    vocab, n = vocab_from_sequences(seqs)
+    hist, _ = learn_prediction(model(n), seqs, vocab, steps=30,
+                               ctx=64, lr=3e-3)
+    assert len(hist) == 30
+
+
 def test_checkpoint_roundtrip(tmp_path):
     core = model(10, seed=1)
     p = str(tmp_path / 'm.pt')

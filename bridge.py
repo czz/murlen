@@ -325,7 +325,8 @@ def learn_prediction(core, seqs, vocab,
                      vigilance=None, patience=20,
                      max_universes=8, diversity=0.,
                      stall=False, curriculum=None,
-                     rebind=False):
+                     rebind=False, depth_close=None,
+                     depth_chunk=25):
     """Self-supervision on sequences: at every position, predict
     the token that comes next. -> loss history.
     `ctx`: symbols per sequence (None = model context).
@@ -390,6 +391,18 @@ def learn_prediction(core, seqs, vocab,
     voices too similar to each other pay in loss: pressure for every
     universe to say something different — talking is worthwhile only
     if different things are said.
+    `depth_close`: closure by engraving depth (None = off, the step
+    budget is the only cap). Measured mechanism of the biological
+    night (sick-organism dish and in-vivo validation, README): the
+    mean train loss is read in chunks of `depth_chunk` steps and the
+    night ends when the last completed chunk sits at or below the
+    depth — consolidation stops itself when the material is engraved,
+    nobody chooses how long the night lasts. 2.2 nats is the golden
+    depth measured by the dose campaign; the 25-step chunk is the
+    granularity validated in vivo (the fine-grained caveat is
+    documented in the README). A chunk containing a non-finite loss
+    never closes the night: mean undefined, depth unreadable.
+    len(hist) at return is the closure time.
     On GPU the batch fills the VRAM free at that moment at every
     step: it decreases if other programs occupy it, rises when they
     release it. If memory is rejected mid-step, the step is repeated
@@ -444,7 +457,10 @@ def learn_prediction(core, seqs, vocab,
     norms = deque(maxlen=GRAD_NORM_HISTORY)
     plan = _curriculum_plan(seqs, steps, curriculum) \
         if curriculum and curriculum > 1 else [(seqs, steps)]
+    closed = False
     for corpus, nsteps in plan:
+        if closed:
+            break
         B = len(corpus)
         order = []
         for _ in range(nsteps):
@@ -526,6 +542,17 @@ def learn_prediction(core, seqs, vocab,
                         opt, lambda i: 1.)
                     above, flat = 0, 0
                     birth = len(hist)
+            # closure by engraving depth: the night ends when the
+            # last completed chunk is engraved — nobody chooses how
+            # long consolidation lasts
+            if depth_close is not None \
+                    and len(hist) % depth_chunk == 0:
+                chunk = hist[-depth_chunk:]
+                if all(math.isfinite(x) for x in chunk) \
+                        and sum(chunk) / len(chunk) \
+                        <= depth_close:
+                    closed = True
+                    break
     return hist, head
 
 
